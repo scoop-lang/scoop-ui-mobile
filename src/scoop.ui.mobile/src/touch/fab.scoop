@@ -1,0 +1,254 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.graphics.svg.SvgAsset
+import scoop.icons.lucide.plus
+import scoop.icons.lucide.x as closeGlyph
+import scoop.math.*
+import scoop.surface.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+
+/** 浮动操作组。margin 相对宿主内容安全区，bottomOffset 用于额外避让自绘工具栏。 */
+public class FabBuilder internal constructor() {
+    public var key: ViewKey = ViewKey.Position
+    public var open: Binding<Boolean>? = None
+    public var handle: OverlayHandle? = None
+    public var enabled: Boolean = true
+    public var atStart: Boolean = false
+    public var diameter: Double = 56.0
+    public var margin: Double = 16.0
+    public var bottomOffset: Double = 0.0
+    public var menuWidth: Double = 192.0
+    public var icon: SvgAsset = plus
+    public var label: String = "展开操作"
+    public var closeLabel: String = "收起操作"
+    public var onOpenChange: (Boolean) -> Unit !{Throw<Throwable>} = {}
+}
+
+private class FabInput(
+    val content: View,
+    val actions: Array<MobileAction>,
+    val options: FabBuilder
+) {
+    init {
+        checkMobileActions(actions)
+        checkTouchLength(options.diameter, "FAB diameter", 44.0)
+        checkTouchLength(options.margin, "FAB margin")
+        checkTouchLength(options.bottomOffset, "FAB bottom offset")
+        checkTouchLength(options.menuWidth, "FAB menu width", 44.0)
+    }
+    val available: Boolean get() = options.enabled && actions.size > 0L
+}
+
+/**
+ * 在内容的底部逻辑末端叠放按钮。让 mobileLayout 统一处理键盘，再将 fab 放在
+ * mobileScaffold 的 body 内。操作层通过锚点定位，因而不受列表或卡片的裁切。
+ */
+public fun fab(
+    content: View,
+    actions: Array<MobileAction>,
+    configure: FabBuilder.() -> Unit = {}
+): View {
+    val builder = FabBuilder()
+    builder.configure()
+    return component(
+        FabInput(content, actions, builder),
+        { props, scope -> Fab(props, scope) },
+        builder.key
+    )
+}
+
+private class Fab(private val props: Props<FabInput>, scope: ComponentScope) : Component(scope) {
+    private val local = state(false)
+    private val layer = OverlayHandle()
+    private val back = BackLayer()
+    public override fun onMount() {
+        back.mount()
+    }
+    public override fun onUnmount() {
+        back.unmount()
+    }
+    private val source = FocusHandle()
+    private val anchor = LayoutAnchor()
+    private val navigation = TouchFocusList()
+    private fun handle(): OverlayHandle = props.value.options.handle ?: layer
+    private fun read(): Boolean = props.value.available &&
+        (props.value.options.open?.value ?: local.value)
+    private fun write(next: Boolean) {
+        val old = read()
+        if (old == next || (next && !props.value.available)) return
+        val options = props.value.options
+        when (options.open) {
+            case Some(val binding) -> binding.value = next
+            case None -> local.value = next
+        }
+        val actual = read()
+        if (actual != old) options.onOpenChange(actual)
+    }
+    private fun toggle() {
+        if (read()) handle().requestClose() else write(true)
+    }
+    public override fun render(): View {
+        val input = props.value
+        val options = input.options
+        back.update(read(), handle())
+        val palette = touchTheme(scope).tokens
+        val owner = this
+        val expanded = read()
+        val glyph = if (expanded) closeGlyph else options.icon
+        val trigger = button(
+            { appearance -> appearance.icon(glyph) { size = 24.0 } },
+            { toggle() }
+        ) {
+            focus = FocusOptions(handle = Some(owner.source))
+            size = ButtonSize.IconLg
+            enabled = input.available
+            semantics = ComponentSemantics(
+                name = Some(if (expanded) options.closeLabel else options.label)
+            )
+            style {
+                surface {
+                    padding = Some(Insets())
+                    style {
+                        corners(Corners.all(options.diameter / 2.0))
+                        boxShadows(palette.effects.floating)
+                    }
+                }
+            }
+        }
+        val items = navigation
+            .actions(input.actions, TouchActionLayout.Floating) { owner.handle().requestClose() }
+        val popup = scrollArea(items) {
+            width = Some(options.menuWidth)
+            height = Some(max(0.0, 56.0 * input.actions.size.toDouble() - 8.0))
+            focus = FocusOptions(tabStop = false)
+            scrollbars = ScrollbarVisibility.Hidden
+            semantics = ComponentSemantics(name = Some(options.label))
+        }
+        val animated = element({ mount -> FabMotion(mount) }, [popup])
+        val enter = palette
+            .motion
+            .resolve(
+                Some(AnimationSpec.Tween(Duration.milliseconds(180L), Easing.EaseOut))
+            )
+        val exit = palette
+            .motion
+            .resolve(
+                Some(AnimationSpec.Tween(Duration.milliseconds(120L), Easing.Linear))
+            )
+        val overlay = portal(binding({ read() }, { next -> write(next) }), animated) {
+            anchored(owner.anchor) {
+                preferredSide = OverlaySide.Top
+                alignment = if (options.atStart) OverlayAlignment.Start else OverlayAlignment.End
+                gap = 12.0
+                viewportPadding = 12.0
+            }
+            mode = OverlayMode.NonModal
+            anchorVisibility = AnchorVisibility.Close
+            focus = Some(OverlayFocusOptions(restoreTarget = Some(owner.source)))
+            dismiss = OverlayDismiss(true, OutsidePress.CloseAndConsume, includeAnchor = true)
+            transition = PresenceOptions(enter, exit)
+            handle = Some(owner.handle())
+        }
+        return element(
+            options,
+            { props, scope -> FabLayout(props, scope) },
+            [
+                input.content,
+                element({ mount -> FabTrigger(owner.anchor, mount) }, [trigger]),
+                overlay
+            ]
+        )
+    }
+}
+
+internal fun fabBounds(
+    size: Size,
+    direction: LayoutDirection,
+    atStart: Boolean,
+    diameter: Double,
+    margin: Double,
+    bottom: Double
+): Rect {
+    val side = min(diameter, min(size.width, size.height))
+    val dx = min(margin, max(0.0, (size.width - side) / 2.0))
+    val start = atStart != (direction == LayoutDirection.Rtl)
+    val x = if (start) dx else size.width - side - dx
+    val y = max(0.0, size.height - bottom - margin - side)
+    return Rect(x, y, side, side)
+}
+
+private class FabLayout(private val props: Props<FabBuilder>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val input = props.value
+        val minimum = input.diameter + input.margin * 2.0
+        val base = context.measureChild(0L, constraints)
+        val size = constraints
+            .constrain(
+                Size(
+                    constraints.maxWidth ?: max(minimum, base.size.width),
+                    max(minimum + input.bottomOffset, base.size.height)
+                )
+            )
+        if (size != base.size) context.measureChild(0L, Constraints.tight(size))
+        val placement = fabBounds(
+            size, context.layoutDirection, input.atStart,
+            input.diameter, input.margin, input.bottomOffset
+        )
+        context.measureChild(1L, Constraints.tight(placement.size))
+        context.measureChild(2L, Constraints())
+        context.placeChild(0L, Point(0.0, 0.0))
+        context.placeChild(1L, placement.origin)
+        context.placeChild(2L, Point(0.0, 0.0))
+        return LayoutResult(LayoutMetrics(size), Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        context.children()
+    }
+}
+
+/** 锚点单独围住按钮。点击页面的其余区域属于外部点击。 */
+private class FabTrigger(private val anchor: LayoutAnchor, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun onMount() {
+        scope.layoutAnchor(anchor)
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        context.anchor(anchor, Rect(0.0, 0.0, context.size.width, context.size.height))
+        context.children()
+    }
+}
+
+private class FabMotion(scope: ComponentScope) : Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        val overlay = context.overlayLayout!!
+        val progress = overlay.presence.progress
+        if (progress < 1.0) {
+            context.saveLayer(progress)
+            val sign = if (overlay.side == Some(OverlaySide.Top)) 1.0 else -1.0
+            context.translate(0.0, sign * (1.0 - progress) * 12.0)
+        }
+        context.children()
+        if (progress < 1.0) context.restore()
+    }
+}

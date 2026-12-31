@@ -1,0 +1,229 @@
+package scoop.examples.mobile
+
+import scoop.graphics.*
+import scoop.graphics.svg.SvgAsset
+import scoop.icons.lucide.calendarDays
+import scoop.icons.lucide.chevronRight
+import scoop.icons.lucide.panelLeft
+import scoop.icons.lucide.folder
+import scoop.icons.lucide.settings
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.mobile.*
+import scoop.ui.style.*
+import scoop.ui.style.shadcn.shadcnTheme
+
+private class Section(val name: String, val subtitle: String, val icon: SvgAsset, val tint: Color)
+
+private fun sections(): Array<Section> = [
+    Section("自适应布局", "分栏、网格与流式排列", panelLeft, Color(0.18, 0.39, 0.90)),
+    Section("手势与菜单", "侧滑、页签与底部面板", folder, Color(0.06, 0.54, 0.46)),
+    Section("日期与时间", "联动滚轮与预约时间", calendarDays, Color(0.79, 0.33, 0.17)),
+    Section("输入与监控", "数字键盘与实时图表", settings, Color(0.50, 0.32, 0.85))
+]
+
+private fun tile(heading: String, value: String): View {
+    val body = column {
+        spacing = 5.0
+        typography(heading, TypographyRole.Muted)
+        typography(value, TypographyRole.Large)
+    }
+    return surface(body, SurfaceLevel.Muted)
+}
+
+private fun sizeName(value: SizeClass): String = if (value == SizeClass.Compact)
+    "Compact"
+else
+    "Regular"
+
+private fun layoutDemo(info: MobileMetrics, open: () -> Unit !{Throw<Throwable>}): View {
+    val size = info.width.toInt().toString() + " × " + info.height.toInt().toString()
+    val rotation = when (info.orientation) {
+        case Portrait -> "竖屏"
+        case Landscape -> "横屏"
+        case Square -> "方形"
+    }
+    val tiles = adaptiveGrid(
+        [
+            tile("可用尺寸", size),
+            tile("屏幕方向", rotation),
+            tile("水平空间", sizeName(info.horizontal)),
+            tile("垂直空间", sizeName(info.vertical))
+        ],
+        minimum = 125.0,
+        maximumColumns = 4,
+        spacing = 10.0
+    )
+    val tags = flowLayout {
+        spacing = 8.0
+        lineSpacing = 10.0
+        val names = ["全部", "现场录音", "播客", "采访记录", "立体声", "会议纪要", "灵感", "待剪辑"]
+        for (i in 0L..<names.size) {
+            item(
+                badge(names[i]) {
+                    variant = if (i == 0L) ButtonVariant.Default else ButtonVariant.Outline
+                }
+            )
+        }
+    }
+    return column {
+        alignment = CrossAlignment.Stretch
+        spacing = 16.0
+        typography("当前窗口", TypographyRole.Large)
+        add(tiles)
+        separator()
+        typography("流式标签", TypographyRole.Large)
+        add(tags)
+        separator()
+        typography("分栏导航", TypographyRole.Large)
+        typography("改变窗口宽度，查看目录、列表和详情如何在一到三栏之间切换。", TypographyRole.Muted)
+        button("打开收件箱", open) {
+            this.size = ButtonSize.Lg
+            style { surface { minimumSize = Some(Size(44.0, 46.0)) } }
+        }
+    }
+}
+
+private fun menuItem(
+    section: Section,
+    selected: Boolean,
+    open: () -> Unit !{Throw<Throwable>}
+): View {
+    val glyph = frame(
+        icon(section.icon) {
+            size = 20.0;
+            color = Some(section.tint)
+        }
+    ) {
+        width = Some(38.0)
+        height = Some(38.0)
+        style {
+            background(Some(Paint(section.tint.withAlpha(0.12))))
+            corners(Corners.all(12.0))
+        }
+    }
+    val text = column {
+        spacing = 3.0
+        typography(section.name, TypographyRole.Large)
+        typography(section.subtitle, TypographyRole.Muted)
+    }
+    val content = row {
+        alignment = CrossAlignment.Center
+        spacing = 12.0
+        item(glyph) { shrink = 0.0 }
+        item(text) { grow = 1.0 }
+        icon(chevronRight) { size = 16.0 }
+    }
+    return button(content, open) {
+        variant = if (selected) ButtonVariant.Secondary else ButtonVariant.Ghost
+        style { surface { minimumSize = Some(Size(44.0, 76.0)) } }
+        semantics = ComponentSemantics(name = Some(section.name))
+    }
+}
+
+private class Catalogue(private val start: Long, scope: ComponentScope) : Component(scope) {
+    private val split = NavigationSplitState(
+        if (start < 0L) NavigationColumn.Sidebar else NavigationColumn.Detail
+    )
+    private val routes = NavigationPath<Long>(if (start < 0L) 0L else start)
+    private val groups = sections()
+    private val panes = SplitColumns(sidebarWidth = 290.0, spacing = 0.0)
+
+    private var expanded = false
+    private val back = MobileBackHandler { routes.pop() || (!expanded && split.back()) }
+    public override fun onMount() {
+        back.attach()
+    }
+    public override fun onUnmount() {
+        back.close()
+    }
+
+    private fun index(wide: Boolean): View {
+        val selected = routes.entries[0L].route
+        val buttons = Array<View>(groups.size) { i ->
+            menuItem(groups[i], wide && selected == i) {
+                if (i != selected) routes.reset([i]) else routes.popToRoot()
+                split.show(NavigationColumn.Detail)
+            }
+        }
+        val menu = column {
+            padding = Insets(12.0, 24.0, 12.0, 24.0)
+            spacing = 8.0
+            alignment = CrossAlignment.Stretch
+            column {
+                padding = Insets(12.0, 0.0, 12.0, 16.0)
+                spacing = 4.0
+                typography("Scoop Mobile", TypographyRole.H2)
+                typography("移动端组件与布局", TypographyRole.Muted)
+            }
+            for (i in 0L..<buttons.size)
+                add(buttons[i])
+        }
+        return scrollArea(menu)
+    }
+
+    private fun page(i: Long, info: MobileMetrics, wide: Boolean): View {
+        val inbox = i == 4L
+        val title = if (inbox) "收件箱" else groups[i].name
+        val header = column {
+            alignment = CrossAlignment.Stretch
+            add(
+                navigationBar(
+                    title,
+                    onBack = if (wide && !inbox)
+                        None
+                    else
+                        Some {
+                            if (!this @Catalogue.routes.pop()) this @Catalogue.split.back()
+                            Unit
+                        },
+                    backLabel = "返回",
+                    minimumHeight = info.barHeight
+                )
+            )
+            separator()
+        }
+        if (inbox) return mobileScaffold(inboxDemo(), Some(header))
+        val body = when (i) {
+            1L -> touchDemo()
+            2L -> wheelsDemo()
+            3L -> controlsDemo()
+            else ->
+                layoutDemo(info) {
+                    routes.push(4L);
+                    Unit
+                }
+        }
+        val panel = column {
+            padding = Insets(16.0, 20.0, 16.0, 36.0)
+            spacing = 16.0
+            alignment = CrossAlignment.Stretch
+            add(body)
+        }
+        return mobileScaffold(scrollArea(panel), Some(header))
+    }
+    public override fun render(): View = mobileLayout { info ->
+        val wide = panes.visibleColumns(info.width, false, split.preferred.value).size > 1L
+        expanded = wide
+        val pages = navigationStack(routes) { i -> page(i, info, wide) }
+        navigationSplitView(split, index(wide), pages, columns = panes)
+    }
+}
+
+/** Pass an initial section (0 to 3) for deep linking, or omit it to start at the catalogue. */
+public fun mobileGallery(section: Long = -1L): View {
+    if (section < -1L || section > 3L)
+        throw IllegalArgumentException(Some("Unknown gallery section"))
+    return component(section, { props, mount -> Catalogue(props.value, mount) })
+}
+
+private class GalleryRoot(scope: ComponentScope) : Component(scope) {
+    public override fun render(): View = mobileGallery()
+}
+
+/** A single scene per platform window. The theme can be switched by the application. */
+public class MobileGalleryScene public constructor() {
+    public val back: MobileBackDispatcher = MobileBackDispatcher()
+    public val theme: ThemeSource = ThemeSource(shadcnTheme())
+    public fun root(scope: ComponentScope): Component = GalleryRoot(scope)
+}

@@ -1,0 +1,110 @@
+package scoop.ui.mobile
+
+import scoop.datetime.*
+import scoop.ui.*
+import scoop.ui.component.TimePickerClock
+
+/** Shared presentation for an inline date-time wheel or a field opening the same wheel. */
+public class WheelDateTimeOptions public constructor(
+    public val columns: WheelDateColumns = WheelDateColumns.Date,
+    public val clock: TimePickerClock = TimePickerClock.Hour24,
+    public val labels: WheelLabels = WheelLabels(),
+    public val wheel: WheelOptions = WheelOptions()
+) {
+    internal fun text(value: LocalDateTime): String {
+        val half = clock == TimePickerClock.Hour12
+        val suffix = if (!half) "" else if (value.hour < 12) " " + labels.am else " " + labels.pm
+        val hour = if (half) (value.hour + 11) % 12 + 1 else value.hour
+        return labels.formatDate(value.date) +
+            "  " +
+            wheelDigits(hour.toLong()) +
+            ":" +
+            wheelDigits(value.minute.toLong()) +
+            suffix
+    }
+}
+
+internal class WheelDateInput(
+    val bound: Binding<LocalDateTime>,
+    val range: WheelDateTimeRange,
+    val options: WheelDateTimeOptions,
+    val commit: (LocalDateTime) -> Unit !{Throw<Throwable>}
+)
+
+/** Inline date-time editor. The binding tracks movement, commit waits for every column. */
+public fun wheelDateTimePicker(
+    value: Binding<LocalDateTime>,
+    range: WheelDateTimeRange,
+    options: WheelDateTimeOptions = WheelDateTimeOptions(),
+    key: ViewKey = ViewKey.Position,
+    onValueCommit: (LocalDateTime) -> Unit !{Throw<Throwable>} = { _ -> Unit }
+): View = component(
+    WheelDateInput(value, range, options, onValueCommit),
+    { current, mount -> WheelDateTimePicker(current, mount) }, key
+)
+
+/** Mounted date-time wheel with linked calendar and clock columns. */
+public class WheelDateTimePicker internal constructor(
+    private val props: Props<WheelDateInput>,
+    scope: ComponentScope
+) : Component(scope) {
+    public override fun render(): View {
+        val input = props.value
+        val options = input.options
+        val source = WheelCalendar(input.bound, input.range, options.clock, options.labels)
+        return wheelPickerGroup(source.columns(Some(options.columns)), options.wheel) { _ ->
+            props.value.commit(props.value.bound.value)
+        }
+    }
+}
+
+internal class WheelTimeInput(
+    val bound: Binding<LocalTime>,
+    val range: WheelDateTimeRange,
+    val clock: TimePickerClock,
+    val labels: WheelLabels,
+    val options: WheelOptions,
+    val commit: (LocalTime) -> Unit !{Throw<Throwable>}
+)
+
+/** Inline time editor. Bounds are inclusive and belong to the same civil day. */
+public fun wheelTimePicker(
+    value: Binding<LocalTime>,
+    minimum: LocalTime = LocalTime(0, 0),
+    maximum: LocalTime = LocalTime(23, 59),
+    minuteStep: Int = 1,
+    clock: TimePickerClock = TimePickerClock.Hour24,
+    labels: WheelLabels = WheelLabels(),
+    options: WheelOptions = WheelOptions(),
+    key: ViewKey = ViewKey.Position,
+    onValueCommit: (LocalTime) -> Unit !{Throw<Throwable>} = { _ -> Unit }
+): View {
+    val day = LocalDate.fromEpochDays(0L)
+    val range = WheelDateTimeRange(
+        LocalDateTime(day, minimum),
+        LocalDateTime(day, maximum),
+        minuteStep
+    )
+    return component(
+        WheelTimeInput(value, range, clock, labels, options, onValueCommit),
+        { current, mount -> WheelTimePicker(current, mount) }, key
+    )
+}
+
+/** Mounted clock editor sharing the same bounds and period logic as WheelDateTimePicker. */
+public class WheelTimePicker internal constructor(
+    private val props: Props<WheelTimeInput>,
+    scope: ComponentScope
+) : Component(scope) {
+    private val civil = binding<LocalDateTime>(
+        { LocalDateTime(props.value.range.first.date, props.value.bound.value) },
+        { next -> props.value.bound.value = next.time }
+    )
+    public override fun render(): View {
+        val input = props.value
+        val source = WheelCalendar(civil, input.range, input.clock, input.labels)
+        return wheelPickerGroup(source.columns(None), input.options) { _ ->
+            props.value.commit(props.value.bound.value)
+        }
+    }
+}

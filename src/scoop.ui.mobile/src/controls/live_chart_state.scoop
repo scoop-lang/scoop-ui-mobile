@@ -1,0 +1,239 @@
+package scoop.ui.mobile
+
+import scoop.math.*
+import scoop.ui.*
+
+/** 非负的毫秒时间戳，可使用采集开始后的相对时间。 */
+public struct LiveSample(val timeMillis: Long, val value: Double)
+
+/** 一次绘制的不可变快照。时间轴左侧可能早于首个样本。 */
+public struct LiveWindow(
+    val startMillis: Long,
+    val endMillis: Long,
+    val samples: Array<LiveSample>,
+    val selected: LiveSample?
+) {
+    /** 在可见时间窗内按时间查找最近样本。等距时优先较早者。 */
+    public fun nearest(fraction: Double): LiveSample? {
+        if (samples.size == 0L || !fraction.isFinite()) return None
+        val offset = min(1.0, max(0.0, fraction)) * (endMillis - startMillis).toDouble()
+        var low = 0L
+        var high = samples.size
+        while (low < high) {
+            val mid = low + (high - low) / 2L
+            if ((samples[mid].timeMillis - startMillis).toDouble() < offset)
+                low = mid + 1L
+            else
+                high = mid
+        }
+        if (low == 0L) return Some(samples[0L])
+        if (low == samples.size) return Some(samples[low - 1L])
+        val left = samples[low - 1L]
+        val right = samples[low]
+        return Some(
+            if (offset -
+                (left.timeMillis - startMillis).toDouble() <=
+                (right.timeMillis - startMillis).toDouble() -
+                offset
+            )
+                left
+            else
+                right
+        )
+    }
+}
+
+internal struct LivePosition(val end: Long?, val cursor: Long?)
+
+/**
+ * UI 线程持有的定长环形缓存。时间窗按时间戳平移，采样间隔无需固定。
+ * capacity 与 windowMillis 均须大于零。缓存满时每次覆盖一个最旧样本。
+ */
+public class LiveChartState public constructor(
+    public val capacity: Long = 1000L,
+    public val windowMillis: Long = 30000L
+) {
+    init {
+        if (capacity <= 0L || windowMillis <= 0L)
+            throw IllegalArgumentException(Some("capacity and windowMillis must be positive"))
+    }
+    private val buffer = MutableArray<LiveSample>(capacity) { _ -> LiveSample(0L, 0.0) }
+    private val revision = state(0L)
+    private var head = 0L
+    private var count = 0L
+    private var pinned: Long? = None
+    private var cursor: Long? = None
+
+    /** 当前保留的样本数。 */
+    public val size: Long
+        get() {
+            revision.value
+            return count
+        }
+    /** 最新样本，不受查看历史影响。 */
+    public val latest: LiveSample? get() = if (size == 0L) None else Some(at(count - 1L))
+    /** 当前时间窗是否跟随新样本向前移动。 */
+    public val following: Boolean
+        get() {
+            revision.value
+            return pinned == None
+        }
+    internal val canPanBack: Boolean
+        get() {
+            if (size == 0L) return false
+            return (pinned ?: at(count - 1L).timeMillis) - at(0L).timeMillis > windowMillis
+        }
+    private fun at(index: Long): LiveSample = buffer[(head + index) % capacity]
+    private fun changed() {
+        revision.value += 1L
+    }
+
+    /** 时间相同会覆盖末项。负时间、乱序或非有限值返回 false，不改动缓存。 */
+    public fun append(timeMillis: Long, value: Double): Boolean {
+        revision.checkMutation()
+        if (timeMillis < 0L || !value.isFinite()) return false
+        val sample = LiveSample(timeMillis, value)
+        if (count > 0L) {
+            val last = at(count - 1L)
+            if (timeMillis < last.timeMillis) return false
+            if (timeMillis == last.timeMillis) {
+                buffer[(head + count - 1L) % capacity] = sample
+                changed()
+                return true
+            }
+        }
+        if (count == capacity) {
+            buffer[head] = sample
+            head = (head + 1L) % capacity
+        } else {
+            buffer[(head + count) % capacity] = sample
+            count += 1L
+        }
+        val first = at(0L).timeMillis
+        if ((cursor ?: first) < first) cursor = None
+        if ((pinned ?: first) < first) pinned = Some(first)
+        changed()
+        return true
+    }
+    /** 清空数据、游标和历史位置。 */
+    public fun clear() {
+        revision.checkMutation()
+        head = 0L
+        count = 0L
+        pinned = None
+        cursor = None
+        changed()
+    }
+    private fun lowerBound(time: Long): Long {
+        var low = 0L
+        var high = count
+        while (low < high) {
+            val mid = low + (high - low) / 2L
+            if (at(mid).timeMillis < time) low = mid + 1L else high = mid
+        }
+        return low
+    }
+    /** 只复制可见的部分，时间窗两端都包含在内。 */
+    public fun window(): LiveWindow {
+        val end = pinned ?: latest?.timeMillis ?: 0L
+        revision.value
+        val start = end - windowMillis
+        val first = lowerBound(start)
+        val right = lowerBound(end)
+        val limit = if (right < count && at(right).timeMillis == end) right + 1L else right
+        val visible = Array<LiveSample>(limit - first) { i -> at(first + i) }
+        val selected = when (cursor) {
+            case Some(val time) -> {
+                val i = lowerBound(time)
+                if (i >= first && i < limit && at(i).timeMillis == time) Some(at(i)) else None
+            }
+
+            case None -> None
+        }
+        return LiveWindow(start, end, visible, selected)
+    }
+    /** 锁定当前时间窗，继续接收样本。 */
+    public fun pause() {
+        revision.checkMutation()
+        if (count == 0L || pinned != None) return
+        pinned = Some(at(count - 1L).timeMillis)
+        changed()
+    }
+    /** 取消读数，回到最新样本。 */
+    public fun resume() {
+        revision.checkMutation()
+        if (pinned == None && cursor == None) return
+        pinned = None
+        cursor = None
+        changed()
+    }
+    internal fun position(): LivePosition = LivePosition(pinned, cursor)
+    internal fun restore(position: LivePosition) {
+        revision.checkMutation()
+        if (count == 0L) return
+        val first = at(0L).timeMillis
+        val last = at(count - 1L).timeMillis
+        pinned = when (position.end) {
+            case Some(val end) -> Some(max(first, min(last, end)))
+            case None -> None
+        }
+        val time = position.cursor
+        cursor = if ((time ?: first) < first || (time ?: last) > last) None else time
+        changed()
+    }
+    /** 相对当前时间窗向前或向后平移，正数表示向较晚时间移动。 */
+    public fun panBy(deltaMillis: Long) {
+        val last = latest ?: return
+        panFrom(pinned ?: last.timeMillis, deltaMillis)
+    }
+    internal fun panFrom(origin: Long, delta: Long) {
+        revision.checkMutation()
+        if (count == 0L) return
+        val first = at(0L).timeMillis
+        val last = at(count - 1L).timeMillis
+        val start = if (last - first <= windowMillis) last else first + windowMillis
+        val base = min(last, max(start, origin))
+        val next = base + min(last - base, max(start - base, delta))
+        val target = if (next == last) None else Some(next)
+        if (pinned == target && cursor == None) return
+        pinned = target
+        cursor = None
+        changed()
+    }
+    /** 按 0..1 横坐标定位并锁定读数。无样本时保持原状态。 */
+    public fun inspect(fraction: Double): LiveSample? = inspect(window(), fraction)
+
+    internal fun inspect(view: LiveWindow, fraction: Double): LiveSample? {
+        revision.checkMutation()
+        val match = view.nearest(fraction) ?: return None
+        val index = lowerBound(match.timeMillis)
+        if (index == count || at(index).timeMillis != match.timeMillis) return None
+        if (pinned != Some(view.endMillis) || cursor != Some(match.timeMillis)) {
+            pinned = Some(view.endMillis)
+            cursor = Some(match.timeMillis)
+            changed()
+        }
+        return Some(at(index))
+    }
+    internal fun selectedIndex(): Long {
+        if (size == 0L) return 0L
+        val time = cursor ?: pinned ?: return count - 1L
+        val index = lowerBound(time)
+        if (index == count) return count - 1L
+        return if (at(index).timeMillis == time) index else max(0L, index - 1L)
+    }
+    /** 以保留样本的索引选点。窗口外的读数会同时移动时间轴。 */
+    public fun select(index: Long): Boolean {
+        revision.checkMutation()
+        if (index < 0L || index >= count) return false
+        val time = at(index).timeMillis
+        val last = at(count - 1L).timeMillis
+        val end = pinned ?: last
+        pinned = Some(
+            if (time > end) time else if (time < end - windowMillis) time + windowMillis else end
+        )
+        cursor = Some(time)
+        changed()
+        return true
+    }
+}

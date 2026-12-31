@@ -1,0 +1,296 @@
+package scoop.ui.mobile
+
+import scoop.datetime.*
+import scoop.graphics.*
+import scoop.graphics.text.FontCollection
+import scoop.ui.style.*
+import scoop.platform.system.OperatingSystem
+import scoop.ui.style.shadcn.shadcnTheme
+import scoop.test.*
+import scoop.ui.*
+import scoop.ui.component.TimePickerClock
+import scoop.window.*
+
+@Test
+private class WheelTests {
+    @Test
+    fun `snap clamps at either end and responds to navigation keys`() {
+        assertEquals(0L, wheelIndex(30L, -0.8))
+        assertEquals(29L, wheelIndex(30L, 32.1))
+        assertEquals(4L, wheelIndex(12L, 4.49))
+        assertEquals(5L, wheelIndex(12L, 4.51))
+        assertEquals(Some(0L), wheelKey(LogicalKey.Named(NamedKey.ArrowUp), 0L, 5L, 3L))
+        assertEquals(Some(3L), wheelKey(LogicalKey.Named(NamedKey.ArrowDown), 2L, 5L, 3L))
+        assertEquals(Some(0L), wheelKey(LogicalKey.Named(NamedKey.Home), 4L, 5L, 3L))
+        assertEquals(Some(4L), wheelKey(LogicalKey.Named(NamedKey.End), 1L, 5L, 3L))
+        assertEquals(Some(1L), wheelKey(LogicalKey.Named(NamedKey.PageUp), 4L, 5L, 3L))
+        assertEquals(Some(4L), wheelKey(LogicalKey.Named(NamedKey.PageDown), 2L, 5L, 3L))
+        assertEquals(None, wheelKey(LogicalKey.Named(NamedKey.Tab), 1L, 5L, 3L))
+    }
+    @Test
+    fun `unequal width wheels keep one shared height and mirrored touch regions`() {
+        val index = state(0L)
+        val columns = [
+            WheelColumn("date", index.binding(), ["Today"], 2.0),
+            WheelColumn("hour", index.binding(), ["12"])
+        ]
+        val size = Size(312.0, 220.0)
+        val left = wheelRects(columns, size, false)
+        assertEquals(Rect(0.0, 0.0, 208.0, 220.0), left[0L])
+        assertEquals(Rect(208.0, 0.0, 104.0, 220.0), left[1L])
+        val right = wheelRects(columns, size, true)
+        assertEquals(Rect(104.0, 0.0, 208.0, 220.0), right[0L])
+        assertEquals(Rect(0.0, 0.0, 104.0, 220.0), right[1L])
+        assertFailsWith<IllegalArgumentException> { wheelPickerGroup([columns[0L], columns[0L]]) }
+        assertFailsWith<IllegalArgumentException> { wheelPickerGroup([]) }
+        assertFailsWith<IllegalArgumentException> { WheelColumn("x", index.binding(), []) }
+        assertFailsWith<IllegalArgumentException> { WheelColumn("x", index.binding(), ["x"], -1.0) }
+        assertFailsWith<IllegalArgumentException> { WheelOptions(visibleCount = 4L) }
+        index.value = 1L
+        assertFailsWith<IllegalArgumentException> { columns[1L].selected() }
+    }
+    @Test
+    fun `overlapping wheels commit only after the last stops`() {
+        val events = ArrayList<String>()
+        val batch = WheelBatch(
+            { busy -> events.add(if (busy) "start" else "rest") },
+            { events.add("commit") }
+        )
+        batch.start()
+        batch.start()
+        batch.stop(true)
+        assertEquals(1L, events.size)
+        batch.stop(true)
+        assertEquals(3L, events.size)
+        assertEquals("start", events[0L])
+        assertEquals("rest", events[1L])
+        assertEquals("commit", events[2L])
+        batch.start()
+        batch.stop(false)
+        batch.start()
+        batch.stop(true, cancelled = true)
+        assertEquals(7L, events.size)
+        assertEquals("rest", events[6L])
+    }
+    @Test
+    fun `minute grid aligns inclusive bounds across midnight and skips incomplete slots`() {
+        val start = LocalDateTime(2027, 12, 31, 23, 59)
+        val end = LocalDateTime(2028, 1, 1, 0, 37)
+        val range = WheelDateTimeRange(start, end, 15)
+        assertEquals(LocalDateTime(2028, 1, 1, 0, 0), range.first)
+        assertEquals(LocalDateTime(2028, 1, 1, 0, 30), range.last)
+        assertFalse(range.accepts(start))
+        assertTrue(range.accepts(range.last))
+        assertFalse(range.accepts(LocalDateTime(2028, 1, 1, 0, 15, 1)))
+        assertEquals(range.last, range.constrain(end))
+        assertEquals(range.first, range.constrain(start))
+        assertFailsWith<IllegalArgumentException> { WheelDateTimeRange(start, start, 5) }
+        assertFailsWith<IllegalArgumentException> { WheelDateTimeRange(end, start) }
+        assertFailsWith<IllegalArgumentException> { WheelDateTimeRange(start, end, 0) }
+        assertFailsWith<IllegalArgumentException> { WheelDateTimeRange(start, end, 60) }
+        assertFailsWith<IllegalArgumentException> {
+            WheelDateTimeRange(start, LocalDateTime(2028, 1, 1, 0, 45, 12))
+        }
+    }
+    @Test
+    fun `month and year changes preserve legal days through leap years`() {
+        val value = state(LocalDateTime(2028, 1, 31, 14, 30))
+        val range = WheelDateTimeRange(
+            LocalDateTime(2028, 1, 1, 0, 0),
+            LocalDateTime(2029, 12, 31, 23, 59),
+            5
+        )
+        val calendar = WheelCalendar(value.binding(), range, TimePickerClock.Hour24, WheelLabels())
+        val mode = Some(WheelDateColumns.YearMonthDay)
+        val initial = calendar.columns(mode)
+        initial[1L].index.value = 1L
+        assertEquals(LocalDateTime(2028, 2, 29, 14, 30), value.value)
+        assertEquals(29L, calendar.columns(mode)[2L].count)
+        initial[0L].index.value = 1L
+        assertEquals(LocalDateTime(2029, 2, 28, 14, 30), value.value)
+        val refreshed = calendar.columns(mode)
+        assertEquals(28L, refreshed[2L].count)
+        assertEquals(27L, refreshed[2L].selected())
+        assertEquals(6L, refreshed[4L].selected())
+        assertEquals("30", refreshed[4L].label(6L))
+    }
+    @Test
+    fun `single day column clamps time at both edges and respects localized text`() {
+        val first = LocalDateTime(2028, 2, 28, 15, 20)
+        val last = LocalDateTime(2028, 3, 1, 9, 40)
+        val value = state(LocalDateTime(2028, 2, 29, 12, 0))
+        val labels = WheelLabels(formatDate = { day -> day.dayOfMonth.toString() + "日" })
+        val source = WheelCalendar(
+            value.binding(),
+            WheelDateTimeRange(first, last, 10),
+            TimePickerClock.Hour24,
+            labels
+        )
+        val mode = Some(WheelDateColumns.Date)
+        val days = source.columns(mode)[0L]
+        assertEquals(3L, days.count)
+        assertEquals("29日", days.label(1L))
+        days.index.value = 0L
+        assertEquals(first, value.value)
+        assertEquals(9L, source.columns(mode)[1L].count)
+        assertEquals(4L, source.columns(mode)[2L].count)
+        days.index.value = 2L
+        assertEquals(last, value.value)
+        assertEquals(10L, source.columns(mode)[1L].count)
+        assertEquals(5L, source.columns(mode)[2L].count)
+    }
+    @Test
+    fun `period converts midnight and noon without moving minutes`() {
+        val first = LocalDateTime(2028, 2, 29, 0, 0)
+        val last = LocalDateTime(2028, 2, 29, 23, 59)
+        val value = state(LocalDateTime(2028, 2, 29, 0, 15))
+        val labels = WheelLabels(am = "AM", pm = "PM")
+        val clock = WheelCalendar(
+            value.binding(),
+            WheelDateTimeRange(first, last, 15),
+            TimePickerClock.Hour12,
+            labels
+        )
+        val columns = clock.columns(None)
+        assertEquals(3L, columns.size)
+        assertEquals(12L, columns[0L].count)
+        assertEquals("12", columns[0L].label(0L))
+        assertEquals("PM", columns[2L].label(1L))
+        columns[2L].index.value = 1L
+        assertEquals(LocalTime(12, 15), value.value.time)
+        clock.columns(None)[0L].index.value = 11L
+        assertEquals(LocalTime(23, 15), value.value.time)
+        columns[2L].index.value = 0L
+        assertEquals(LocalTime(11, 15), value.value.time)
+        value.value = LocalDateTime(2028, 2, 29, 11, 13)
+        assertFailsWith<IllegalArgumentException> { clock.columns(None) }
+    }
+    @Test
+    fun `draft is isolated and rejected or busy confirmations remain open`() {
+        val first = LocalDateTime(2028, 1, 1, 0, 0)
+        val last = LocalDateTime(2028, 1, 1, 12, 0)
+        val value = state(first)
+        val range = WheelDateTimeRange(first, last)
+        val events = ArrayList<String>()
+        val field = DateTimePickerBuilder()
+        field.onConfirm = { next -> events.add(next.toString()) }
+        field.onCancel = { events.add("cancel") }
+        val session = DateTimeSession {
+            DateFieldInput(value.binding(), range, WheelDateTimeOptions(), field)
+        }
+        session.open.value = true
+        session.selection.value = last
+        assertEquals(first, value.value)
+        session.open.value = false
+        session.cancel()
+        assertEquals(1L, events.size)
+        assertEquals("cancel", events[0L])
+        assertEquals(first, value.value)
+        session.open.value = true
+        assertEquals(first, session.selection.value)
+        session.selection.value = last
+        session.busy.value = true
+        session.confirm()
+        assertTrue(session.open.value)
+        assertEquals(first, value.value)
+        session.busy.value = false
+        session.confirm()
+        session.confirm()
+        assertEquals(last, value.value)
+        assertEquals(2L, events.size)
+        assertEquals(last.toString(), events[1L])
+        assertFalse(session.open.value)
+        val fixed = binding<LocalDateTime>({ first }, { _ -> Unit })
+        val refusal = DateTimeSession {
+            DateFieldInput(fixed, range, WheelDateTimeOptions(), field)
+        }
+        refusal.open.value = true
+        refusal.selection.value = last
+        refusal.confirm()
+        assertTrue(refusal.open.value)
+        assertTrue(refusal.rejected.value)
+        assertEquals(2L, events.size)
+    }
+    @Test
+    fun `band and column text render at phone widths in both themes`() {
+        val range = WheelDateTimeRange(
+            LocalDateTime(2026, 1, 1, 8, 0),
+            LocalDateTime(2030, 12, 31, 18, 0),
+            5
+        )
+        val value = state(LocalDateTime(2028, 2, 29, 9, 30))
+        val columns = WheelCalendar(value.binding(), range, TimePickerClock.Hour24, WheelLabels())
+            .columns(Some(WheelDateColumns.YearMonthDay))
+        assertEquals(WheelSeparator.Slash, columns[1L].separator)
+        assertEquals(WheelSeparator.Colon, columns[4L].separator)
+        val batch = WheelBatch({ _ -> Unit }, {})
+        FontCollection()
+            .use { fonts ->
+                for (mode in [ThemeMode.Light, ThemeMode.Dark]) {
+                    val theme = shadcnTheme(mode)
+                        .withPreferences(
+                            ThemePreferences(
+                                textScaleFactor = if (mode == ThemeMode.Light) 1.0 else 1.4
+                            )
+                        )
+                    val metrics = WheelMetrics(WheelOptions(), theme)
+                    val size = Size(288.0, metrics.size)
+                    val rects = wheelRects(columns, size, false)
+                    RasterSurface(288, size.height.toInt())
+                        .use { surface ->
+                            surface
+                                .draw { canvas ->
+                                    canvas.clear(Color.Transparent)
+                                    drawWheelBand(canvas, size, metrics, columns, rects, false)
+                                    for (i in 0L..<columns.size) {
+                                        val selected = columns[i].selected()
+                                        val input = WheelInput(columns[i], selected, metrics, batch)
+                                        canvas.save()
+                                        try {
+                                            canvas.translate(rects[i].x, 0.0)
+                                            WheelText()
+                                                .use { text ->
+                                                    text
+                                                        .draw(
+                                                            canvas,
+                                                            input,
+                                                            fonts,
+                                                            rects[i].size,
+                                                            selected.toDouble() * metrics.height,
+                                                            false
+                                                        )
+                                                }
+                                        } finally {
+                                            canvas.restore()
+                                        }
+                                    }
+                                }
+                            val pixels = surface.readPixels()
+                            val middle = size.height.toLong() / 2L
+                            assertEquals(0, pixels[3L].toUByte().toInt())
+                            for (x in 2L..<286L)
+                                assertEquals(
+                                    255,
+                                    pixels[(middle * 288L + x) * 4L + 3L].toUByte().toInt()
+                                )
+                        }
+                }
+            }
+    }
+    @Test
+    fun `accessibility preserves display text instead of speaking row numbers`() {
+        val minutes = WheelColumn("分钟", state(6L).binding(), 12L) { n -> (n * 5L).toString() }
+        val voice = wheelProperties(minutes, 6L, true, OperatingSystem.Darwin)
+        assertEquals(Some("分钟"), voice.name)
+        assertEquals(Some("30"), voice.value)
+        assertEquals(None, voice.range)
+        for (system in [OperatingSystem.Android, OperatingSystem.Hmos]) {
+            val node = wheelProperties(minutes, 6L, false, system)
+            assertEquals(Some("分钟 30"), node.name)
+            assertEquals(None, node.value)
+            assertEquals(6.0, node.range!!.value)
+            assertEquals(11.0, node.range!!.maximum)
+            assertFalse(node.enabled)
+        }
+    }
+}

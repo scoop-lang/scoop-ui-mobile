@@ -1,0 +1,294 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.platform.time.MonotonicInstant
+import scoop.test.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.window.*
+
+private fun padKey(key: LogicalKey, control: Boolean = false): KeyEvent {
+    val side = ModifierSides(None, None)
+    return KeyEvent(
+        PhysicalKey.Code(KeyCode.Digit1), key, KeyLocation.Standard, ElementState.Pressed, false,
+        Modifiers(false, control, false, false, false, false, side, side, side, side),
+        false, InputTime.Observed(MonotonicInstant(0L, 0))
+    )
+}
+
+@Test
+private class MobileControlsTest {
+    @Test
+    fun `a field reads current binding and writes once only after focus is accepted`() {
+        val value = state(false)
+        val writes = ArrayList<Boolean>()
+        val checked = binding(
+            get = { value.value },
+            set = { next ->
+                value.value = next
+                writes.add(next)
+            }
+        )
+        val row = FieldHit(checked, true, Color.Black) { true }
+        value.value = true
+        row.activate()
+        assertFalse(value.value)
+        assertEquals(1L, writes.size)
+        FieldHit(checked, false, Color.Black) { true }.activate()
+        FieldHit(checked, true, Color.Black) { false }.activate()
+        assertEquals(1L, writes.size)
+        row.activate()
+        assertTrue(value.value)
+        assertEquals(2L, writes.size)
+    }
+
+    @Test
+    fun `digits preserve leading zeros and completion requires an accepted value`() {
+        val value = state("")
+        val completions = ArrayList<String>()
+        val input = NumberPadInput(
+            value.binding(), Some(3L), NumberPadAction.Clear("清空"), true,
+            "退格", { text -> completions.add(text) }, None
+        )
+        input.backspace()
+        assertFalse(input.type("12"))
+        assertFalse(input.type("A"))
+        assertFalse(input.type("."))
+        for (digit in ["0", "0", "4", "5"])
+            assertTrue(input.type(digit))
+        assertEquals("004", value.value)
+        assertEquals(1L, completions.size)
+        assertEquals("004", completions[0L])
+        input.backspace()
+        assertTrue(input.type("8"))
+        assertEquals("008", completions[1L])
+        input.auxiliary()
+        assertEquals("", value.value)
+        val rejected = NumberPadInput(
+            binding(get = { "" }, set = { _ -> }), Some(1L),
+            NumberPadAction.Spacer, true, "退格", { text -> completions.add(text) }, None
+        )
+        rejected.type("2")
+        assertEquals(2L, completions.size)
+    }
+
+    @Test
+    fun `keyboard and touch share decimal editing cancellation and disabled behavior`() {
+        val value = state("")
+        val cancelled = state(0)
+        val input = NumberPadInput(
+            value.binding(), Some(4L), NumberPadAction.Decimal(","), true,
+            "退格", {}, Some { cancelled.value += 1 }
+        )
+        input.auxiliary()
+        assertEquals("0,", value.value)
+        assertTrue(input.keyboard(padKey(LogicalKey.Character("."))))
+        assertTrue(input.keyboard(padKey(LogicalKey.Character("8"))))
+        assertFalse(input.keyboard(padKey(LogicalKey.Character("3"), control = true)))
+        assertEquals("0,8", value.value)
+        assertTrue(input.keyboard(padKey(LogicalKey.Named(NamedKey.Backspace))))
+        assertEquals("0,", value.value)
+        assertTrue(input.keyboard(padKey(LogicalKey.Named(NamedKey.Escape))))
+        assertEquals(1, cancelled.value)
+        val disabled = NumberPadInput(
+            value.binding(), None, NumberPadAction.Clear("清空"),
+            false, "退格", {}, None
+        )
+        assertFalse(disabled.type("8"))
+        disabled.backspace()
+        disabled.auxiliary()
+        assertEquals("0,", value.value)
+        assertTrue(input.keyboard(padKey(LogicalKey.Named(NamedKey.Delete))))
+        assertEquals("", value.value)
+    }
+
+    @Test
+    fun `slide starts on the thumb follows logical direction and uses final release`() {
+        val track = SlideTrack(Size(256.0, 56.0), false)
+        val rtl = SlideTrack(Size(256.0, 56.0), true)
+        assertEquals(200.0, track.travel)
+        assertEquals(Point(28.0, 28.0), track.center(0.0))
+        assertEquals(track.center(1.0), rtl.center(0.0))
+        assertTrue(rtl.accepts(Point(240.0, 20.0)))
+        assertFalse(track.accepts(Point(240.0, 20.0)))
+        assertFalse(SlideTrack(Size(100.0, 56.0), false).accepts(Point(20.0, 20.0)))
+        assertEquals(0.0, rtl.progress(180.0))
+        assertEquals(0.85, rtl.progress(-170.0))
+        assertEquals(1.0, track.progress(500.0))
+        val done = state(false)
+        val calls = state(0)
+        val input = SlideInput("确认", done.binding(), true, 0.85, SlideButtonLabels()) {
+            calls.value += 1
+        }
+        assertFalse(input.commit(track.progress(169.0)))
+        assertTrue(input.commit(track.progress(170.0)))
+        assertFalse(input.commit(1.0))
+        assertEquals(1, calls.value)
+        done.value = false
+        assertTrue(input.commit(1.0))
+        assertEquals(2, calls.value)
+    }
+
+    @Test
+    fun `second activation must occur within five seconds even when timer delivery is late`() {
+        val gate = SlideConfirmation()
+        val start = MonotonicInstant(0L, 0)
+        val deadline = start + Duration.seconds(5L)
+        assertEquals(Some(deadline), gate.activate(start))
+        assertTrue(gate.armed)
+        assertEquals(Some(deadline + Duration.seconds(5L)), gate.activate(deadline))
+        assertEquals(None, gate.activate(deadline + Duration.seconds(1L)))
+        assertFalse(gate.armed)
+        val now = deadline + Duration.seconds(2L)
+        gate.activate(now)
+        gate.reset()
+        assertEquals(Some(now + Duration.seconds(5L)), gate.activate(now))
+    }
+
+    @Test
+    fun `disabled or rejected slide cannot emit completion`() {
+        val calls = state(0)
+        val input = SlideInput(
+            "确认", binding(get = { false }, set = { _ -> }), true, 0.8,
+            SlideButtonLabels()
+        ) { calls.value += 1 }
+        assertFalse(input.commit(1.0))
+        val disabled = SlideInput(
+            "确认", state(false).binding(), false, 0.8,
+            SlideButtonLabels()
+        ) { calls.value += 1 }
+        assertFalse(disabled.commit(1.0))
+        assertEquals(0, calls.value)
+    }
+
+    @Test
+    fun `capacity preserves unused space and overflow does not erase proportions`() {
+        val parts = [
+            MeterSegment("录音", 4.0),
+            MeterSegment("资料", 2.0),
+            MeterSegment("无", -1.0),
+            MeterSegment("未知", Double.NaN),
+            MeterSegment("无限", Double.POSITIVE_INFINITY)
+        ]
+        val shares = meterShares(parts, Some(8.0))
+        assertEquals(0.5, shares[0L])
+        assertEquals(0.25, shares[1L])
+        for (i in 2L..<5L)
+            assertEquals(0.0, shares[i])
+        assertEquals(2.0 / 3.0, meterShares(parts, Some(3.0))[0L])
+        assertEquals(0.0, meterShares([MeterSegment("空", 0.0)], None)[0L])
+        assertEquals(0L, meterShares([], None).size)
+        val huge = [MeterSegment("A", Double.MAX_VALUE), MeterSegment("B", Double.MAX_VALUE)]
+        assertEquals(0.5, meterShares(huge, None)[1L])
+    }
+
+    @Test
+    fun `irregular samples replace duplicates ignore invalid values and wrap in order`() {
+        val stream = LiveChartState(3L, 100L)
+        assertEquals(None, stream.latest)
+        assertEquals(None, stream.inspect(0.5))
+        assertFalse(stream.append(-1L, 3.0))
+        assertFalse(stream.append(0L, Double.NaN))
+        assertTrue(stream.append(0L, -1.0))
+        assertTrue(stream.append(10L, 2.0))
+        assertTrue(stream.append(10L, 3.0))
+        assertFalse(stream.append(5L, 2.0))
+        assertEquals(2L, stream.size)
+        assertEquals(Some(LiveSample(10L, 3.0)), stream.latest)
+        stream.append(50L, 4.0)
+        val snapshot = stream.window()
+        stream.append(110L, 8.0)
+        val view = stream.window()
+        assertEquals(10L, view.startMillis)
+        assertEquals(110L, view.endMillis)
+        assertEquals(3L, view.samples.size)
+        assertEquals(10L, view.samples[0L].timeMillis)
+        assertEquals(0L, snapshot.samples[0L].timeMillis)
+        assertEquals(Some(LiveSample(10L, 3.0)), view.nearest(0.2))
+        assertEquals(Some(LiveSample(50L, 4.0)), view.nearest(0.21))
+        assertEquals(None, view.nearest(Double.NaN))
+        stream.clear()
+        assertEquals(0L, stream.size)
+        assertTrue(stream.following)
+    }
+
+    @Test
+    fun `scrubbing freezes a time window and advancing to the last page resumes following`() {
+        val stream = LiveChartState(10L, 100L)
+        for (i in [0L, 10L, 80L, 140L, 170L, 220L])
+            stream.append(i, i.toDouble())
+        val selected = stream.inspect(0.51)
+        assertEquals(Some(LiveSample(170L, 170.0)), selected)
+        assertFalse(stream.following)
+        stream.append(300L, 60.0)
+        assertEquals(220L, stream.window().endMillis)
+        assertEquals(selected, stream.window().selected)
+        assertEquals(Some(LiveSample(300L, 60.0)), stream.latest)
+        stream.panBy(-50L)
+        assertEquals(170L, stream.window().endMillis)
+        assertEquals(None, stream.window().selected)
+        stream.panBy(Long.MIN_VALUE)
+        assertEquals(0L, stream.window().startMillis)
+        stream.panBy(Long.MAX_VALUE)
+        assertTrue(stream.following)
+        assertTrue(stream.select(0L))
+        assertEquals(0L, stream.window().selected!!.timeMillis)
+        assertFalse(stream.select(-1L))
+        assertFalse(stream.select(stream.size))
+        stream.resume()
+        assertEquals(300L, stream.window().endMillis)
+    }
+
+    @Test
+    fun `cancelled timeline returns to the inspected point or resumes the incoming stream`() {
+        val stream = LiveChartState(6L, 100L)
+        for (time in [10L, 80L, 120L, 160L, 200L])
+            stream.append(time, time.toDouble())
+        val live = stream.position()
+        val selected = stream.inspect(0.6)
+        val saved = stream.position()
+        stream.panFrom(200L, -20L)
+        stream.append(240L, 1.0)
+        stream.panFrom(200L, -30L)
+        assertEquals(170L, stream.window().endMillis)
+        stream.restore(saved)
+        assertEquals(200L, stream.window().endMillis)
+        assertEquals(selected, stream.window().selected)
+        stream.restore(live)
+        assertEquals(240L, stream.window().endMillis)
+        assertTrue(stream.following)
+    }
+
+    @Test
+    fun `eviction and extreme timestamps keep the window and cursor valid`() {
+        val stream = LiveChartState(2L, 10L)
+        stream.append(Long.MAX_VALUE - 8L, 1.0)
+        stream.append(Long.MAX_VALUE - 3L, 2.0)
+        assertTrue(stream.select(0L))
+        stream.append(Long.MAX_VALUE, 3.0)
+        assertEquals(None, stream.window().selected)
+        stream.resume()
+        assertEquals(Long.MAX_VALUE - 10L, stream.window().startMillis)
+        assertEquals(Some(LiveSample(Long.MAX_VALUE, 3.0)), stream.inspect(1.0))
+        assertEquals(0.5, LiveDomain(7.0, 7.0).fraction(7.0))
+        assertEquals(0.5, LiveDomain(-Double.MAX_VALUE, Double.MAX_VALUE).fraction(0.0))
+    }
+
+    @Test
+    fun `invalid configuration is rejected before mounting`() {
+        assertFailsWith<IllegalArgumentException> { LiveChartState(0L) }
+        assertFailsWith<IllegalArgumentException> { LiveChartState(4L, 0L) }
+        assertFailsWith<IllegalArgumentException> {
+            liveChart("图", LiveChartState(), domain = ChartDomain.Fixed(1.0, 0.0))
+        }
+        assertFailsWith<IllegalArgumentException> { stackedMeter("图", [], capacity = Some(0.0)) }
+        assertFailsWith<IllegalArgumentException> { numberPad(state("").binding(), Some(0L)) }
+        assertFailsWith<IllegalArgumentException> {
+            numberPad(state("").binding(), action = NumberPadAction.Decimal("/"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            slideButton("确认", state(false).binding(), threshold = 0.0)
+        }
+    }
+}

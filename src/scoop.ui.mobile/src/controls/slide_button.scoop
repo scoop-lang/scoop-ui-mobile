@@ -1,0 +1,412 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.graphics.text.TextAlignment
+import scoop.math.*
+import scoop.platform.time.MonotonicInstant
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.ui.style.Theme
+import scoop.window.*
+import scoop.window.accessibility.*
+
+/** 两次独立激活的可见提示和状态文案。 */
+public struct SlideButtonLabels(
+    val alternative: String = "或点按两次",
+    val confirm: String = "再次点按确认",
+    val completed: String = "已完成"
+)
+
+internal struct SlideTrack(val size: Size, val rtl: Boolean) {
+    val diameter: Double get() = max(0.0, min(48.0, min(size.width, size.height) - 8.0))
+    val travel: Double get() = max(0.0, size.width - diameter - 8.0)
+    fun center(progress: Double): Point = Point(
+        size.width * 0.5 + (progress - 0.5) * travel * (if (rtl) -1.0 else 1.0),
+        size.height * 0.5
+    )
+    fun accepts(point: Point): Boolean = size.width >=
+        160.0 &&
+        travel >=
+        48.0 &&
+        abs(point.x - center(0.0).x) <=
+        diameter *
+        0.5 +
+        4.0
+    fun progress(dx: Double): Double = if (travel < 48.0 || !dx.isFinite())
+        0.0
+    else
+        min(1.0, max(0.0, (if (rtl) -dx else dx) / travel))
+}
+
+internal class SlideInput(
+    val title: String,
+    val completed: Binding<Boolean>,
+    val enabled: Boolean,
+    val threshold: Double,
+    val labels: SlideButtonLabels,
+    val onComplete: () -> Unit !{Throw<Throwable>}
+) {
+    init {
+        if (!threshold.isFinite() || threshold <= 0.0 || threshold > 1.0)
+            throw IllegalArgumentException(Some("slide threshold must be in (0, 1]"))
+    }
+    val available: Boolean get() = enabled && !completed.value
+    fun commit(progress: Double): Boolean {
+        if (!available || !progress.isFinite() || progress < threshold) return false
+        completed.value = true
+        if (!completed.value) return false
+        onComplete()
+        return true
+    }
+}
+
+// 系统可能延迟投递定时器，激活时还需用单调时钟核对期限。
+internal class SlideConfirmation {
+    private val deadline = state<MonotonicInstant?>(None)
+    val armed: Boolean get() = deadline.value != None
+    fun activate(now: MonotonicInstant): MonotonicInstant? {
+        val limit = deadline.value
+        if (limit != None && now < limit!!) {
+            reset()
+            return None
+        }
+        val next = now + Duration.seconds(5L)
+        deadline.value = Some(next)
+        return Some(next)
+    }
+    fun reset() {
+        if (armed) deadline.value = None
+    }
+}
+
+private class SlideView(
+    val input: SlideInput,
+    val theme: Theme,
+    val confirmation: SlideConfirmation,
+    val done: Boolean
+)
+
+private class SlideButton(private val props: Props<SlideInput>, scope: ComponentScope) :
+    Component(scope) {
+    private val confirmation = SlideConfirmation()
+    private val themes = controlsThemeSource()
+    public override fun render(): View {
+        val input = props.value
+        val theme = themes.read(scope)
+        val done = input.completed.value
+        val caption = if (confirmation.armed) input.labels.confirm else input.labels.alternative
+        val hidden = ComponentSemantics(hidden = true)
+        val ink = if (done)
+            theme.tokens.palette.primary.foreground
+        else
+            theme.tokens.palette.background.foreground
+        val text = column {
+            alignment = CrossAlignment.Stretch
+            spacing = 2.0
+            label(if (done) input.labels.completed else input.title) {
+                semantics = hidden
+                settings { alignment = TextAlignment.Center }
+                style {
+                    color = Some(ink);
+                    weight = Some(600)
+                }
+            }
+            if (!done)
+                label(caption) {
+                    semantics = hidden
+                    settings { alignment = TextAlignment.Center }
+                    style {
+                        fontSize = Some(theme.tokens.typography.caption.fontSize)
+                        color = Some(
+                            if (this @SlideButton.confirmation.armed)
+                                ink
+                            else
+                                theme.tokens.palette.muted.foreground
+                        )
+                    }
+                }
+        }
+        return element(
+            SlideView(input, theme, confirmation, done),
+            { current, mount -> SlideInk(current, mount) }, [text]
+        )
+    }
+}
+
+private class SlideInk(private val props: Props<SlideView>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val area = scope.createArea(focusable = true)
+    private val focus = scope.focusTarget(area)
+    private val semantics = scope.semantics(SemanticRole.Button)
+    private val motion = scope.animation(0.0)
+    private var accepted: SlideTrack? = None
+    private var active: SlideTrack? = None
+    private val timeout = scope.createDeadline { disarm() }
+    private var prior = props.value.input
+    private val drag = scope.drag(area, options(), { p -> accepts(p) }, { e -> handle(e) })
+    private val press = scope.press(area) { activate() }
+
+    init {
+        semantics.bindFocus(Some(focus))
+        scope.routeSemanticsChildren(Some(semantics))
+        scope
+            .resource {
+                area
+                    .scope
+                    .addEventHandler { context, event ->
+                        when (event) {
+                            case FocusChanged(false) -> cancel()
+
+                            case Keyboard(val key) -> {
+                                if (key.state ==
+                                    ElementState.Pressed &&
+                                    !key.synthetic &&
+                                    key.logicalKey ==
+                                    LogicalKey.Named(NamedKey.Escape) &&
+                                    (active != None || props.value.confirmation.armed)
+                                ) {
+                                    context.consume()
+                                    cancel()
+                                }
+                            }
+
+                            else -> {}
+                        }
+                    }
+            }
+        scope
+            .observeWindowActivity { activity ->
+                if (!activity.visible || activity.occluded) cancel()
+            }
+    }
+    private fun options(): DragOptions = DragOptions(
+        DragAxis.Horizontal, threshold = 8.0, enabled = props.value.input.available
+    )
+    private fun accepts(point: Point): Boolean = props.value.input.available &&
+        (accepted?.accepts(point) ?: false)
+    private fun disarm() {
+        timeout.cancel()
+        props.value.confirmation.reset()
+    }
+    private fun cancel() {
+        drag.cancel()
+        disarm()
+    }
+    private fun activate(): SemanticActionResult {
+        val input = props.value.input
+        if (!input.available || active != None) return SemanticActionResult.Unavailable
+        when (props.value.confirmation.activate(MonotonicTimeSource.now())) {
+            case Some(val deadline) -> timeout.schedule(deadline)
+
+            case None -> {
+                timeout.cancel()
+                if (!input.commit(1.0)) return SemanticActionResult.Rejected
+            }
+        }
+        return SemanticActionResult.Completed
+    }
+    private fun reset() {
+        active = None
+        if (!scope.isMounted) return
+        if (props.value.theme.tokens.motion.preference == MotionPreference.Reduced)
+            motion.snapTo(0.0)
+        else
+            motion.animateTo(0.0, AnimationSpec.Tween(Duration.milliseconds(160L)))
+    }
+    private fun move(sample: DragSample): Double {
+        val track = active ?: return 0.0
+        if (accepted !=
+            active ||
+            !props.value.input.available ||
+            sample.position.y <
+            -12.0 ||
+            sample.position.y >
+            track.size.height +
+            12.0
+        ) {
+            cancel()
+            return 0.0
+        }
+        val amount = track.progress(sample.displacement)
+        motion.snapTo(amount)
+        return amount
+    }
+    private fun handle(event: DragEvent) {
+        if (!scope.isMounted) return
+        when (event) {
+            case Started(val sample) -> {
+                if (!accepts(sample.start)) {
+                    drag.cancel();
+                    return
+                }
+                disarm()
+                focus.handle.requestFocus(FocusOrigin.Pointer)
+                active = accepted
+                move(sample)
+            }
+
+            case Moved(val sample) -> move(sample)
+
+            case Ended(val sample) -> {
+                val progress = move(sample)
+                active = None
+                if (!props.value.input.commit(progress)) reset()
+            }
+
+            case Cancelled(_, _) -> reset()
+        }
+    }
+    public override fun update(): UiInvalidation {
+        val view = props.value
+        val input = view.input
+        val available = input.available
+        if (!available || prior.threshold != input.threshold || prior.title != input.title) cancel()
+        prior = input
+        area.scope.enabled = available
+        drag.update(options(), { p -> accepts(p) }, { e -> handle(e) })
+        press.update(PressOptions(available)) { activate() }
+        if (view.done) motion.snapTo(0.0)
+        semantics
+            .update(
+                SemanticProperties(
+                    name = Some(input.title),
+                    description = Some(
+                        if (view.done)
+                            input.labels.completed
+                        else if (view.confirmation.armed)
+                            input.labels.confirm
+                        else
+                            input.labels.alternative
+                    ),
+                    enabled = available,
+                    live = SemanticLive.Polite
+                ),
+                SemanticActions(invoke = Some { activate() })
+            )
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val width = constraints.constrain(Size(constraints.maxWidth ?: 280.0, 0.0)).width
+        val inset = if (width >= 160.0) 56.0 else 8.0
+        val child = context
+            .measureChild(
+                0L,
+                Constraints(
+                    maxWidth = Some(max(0.0, width - inset * 2.0)), maxHeight = constraints
+                        .maxHeight
+                )
+            )
+            .size
+        val size = constraints.constrain(Size(width, max(56.0, child.height + 16.0)))
+        context
+            .placeChild(0L, Point((width - child.width) * 0.5, (size.height - child.height) * 0.5))
+        return LayoutResult(LayoutMetrics(size), Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        val view = props.value
+        val size = context.size
+        val shape = SlideTrack(size, context.layoutDirection == LayoutDirection.Rtl)
+        val bounds = Rect(0.0, 0.0, size.width, size.height)
+        val radius = size.height * 0.5
+        val progress = if (view.done) 1.0 else motion.value
+        val center = shape.center(progress)
+        val ready = view.done || (active != None && progress >= view.input.threshold)
+        val palette = view.theme.tokens.palette
+        val primary = palette.primary
+        val interaction = press.interaction
+        context.place(area, bounds)
+        context.semantics(semantics, bounds)
+        context
+            .onFrameComplete { frame ->
+                if (frame.submission == FrameSubmission.Accepted) {
+                    if (active != None && active != Some(shape)) cancel()
+                    accepted = Some(shape)
+                }
+            }
+        if (!view.input.enabled) context.saveBackdropLayer(view.theme.tokens.disabledOpacity)
+        context
+            .draw { p ->
+                val track = if (ready) primary.background else palette.muted.background
+                p.canvas.drawRoundRect(bounds, radius, radius, Paint(track))
+                if (progress > 0.0 && !ready) {
+                    val w = shape.diameter + 8.0 + shape.travel * progress
+                    p
+                        .canvas
+                        .drawRoundRect(
+                            Rect(if (shape.rtl) size.width - w else 0.0, 0.0, w, size.height),
+                            radius, radius, Paint(primary.background.withAlpha(0.16))
+                        )
+                }
+                if (interaction.focusVisible || view.confirmation.armed)
+                    p
+                        .canvas
+                        .drawRoundRect(
+                            bounds,
+                            radius,
+                            radius,
+                            Paint(palette.ring, PaintingStyle.Stroke, 2.0)
+                        )
+            }
+        if (progress > 0.0 && !view.done) context.saveBackdropLayer(max(0.0, 1.0 - progress * 5.0))
+        context.children()
+        if (progress > 0.0 && !view.done) context.restore()
+        if (size.width >= 160.0 && shape.diameter > 0.0)
+            context
+                .draw { p ->
+                    val scale = if (interaction.pressed || active != None) 0.92 else 1.0
+                    val d = shape.diameter * scale * 0.12
+                    val x = center.x
+                    val y = center.y
+                    val line = Paint(
+                        if (ready) primary.background else primary.foreground,
+                        PaintingStyle.Stroke,
+                        2.5
+                    )
+                    p
+                        .canvas
+                        .drawCircle(
+                            center, shape.diameter * 0.5 * scale,
+                            Paint(if (ready) primary.foreground else primary.background)
+                        )
+                    if (ready) {
+                        p.canvas.drawLine(Point(x - d, y), Point(x - d * 0.3, y + d * 0.7), line)
+                        p
+                            .canvas
+                            .drawLine(
+                                Point(x - d * 0.3, y + d * 0.7),
+                                Point(x + d, y - d * 0.7),
+                                line
+                            )
+                    } else {
+                        val dx = if (shape.rtl) -d else d
+                        p.canvas.drawLine(Point(x - dx, y), Point(x + dx, y), line)
+                        for (dy in [-d, d])
+                            p.canvas.drawLine(Point(x, y + dy), Point(x + dx, y), line)
+                    }
+                }
+        if (!view.input.enabled) context.restore()
+    }
+}
+
+/**
+ * 从起始滑块横拖并在阈值处松手确认。另可在 5 秒内激活两次，Escape 可取消。
+ * 绑定接受 true 后才调用 onComplete。宿主写入 false 恢复待确认状态。
+ */
+public fun slideButton(
+    title: String,
+    completed: Binding<Boolean>,
+    enabled: Boolean = true,
+    threshold: Double = 0.85,
+    labels: SlideButtonLabels = SlideButtonLabels(),
+    key: ViewKey = ViewKey.Position,
+    onComplete: () -> Unit !{Throw<Throwable>} = {}
+): View = component(
+    SlideInput(title, completed, enabled, threshold, labels, onComplete),
+    { props, scope -> SlideButton(props, scope) }, key
+)

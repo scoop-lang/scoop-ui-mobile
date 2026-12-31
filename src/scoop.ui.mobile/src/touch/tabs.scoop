@@ -1,0 +1,452 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.graphics.text.TextAlignment
+import scoop.math.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.ui.style.Theme as TouchTheme
+import scoop.window.ContactId
+import scoop.window.LogicalPosition
+
+/** 通过 Choice 的键关联页签和页面。可选的 pageHeight 为各页启用独立纵向滚动。 */
+public class SwipeableTabsBuilder<T : Equals<T>> internal constructor() {
+    public var key: ViewKey = ViewKey.Position
+    public var enabled: Boolean = true
+    public var variant: TabsVariant = TabsVariant.Default
+    public var activation: TabActivation = TabActivation.Auto
+    public var spacing: Double = 12.0
+    public var minimumTabWidth: Double = 72.0
+    public var pageHeight: Double? = None
+    public var dragThreshold: Double = 8.0
+    public var systemEdge: Double = 20.0
+    public var projectionSeconds: Double = 0.12
+    public var handle: CarouselHandle? = None
+    public var semantics: ComponentSemantics = ComponentSemantics()
+    public var onValueChange: (T) -> Unit !{Throw<Throwable>} = {}
+    public var onDragCancel: (DragCancelReason) -> Unit !{Throw<Throwable>} = {}
+    private val entries = ArrayList<SwipeTab<T>>()
+    /** pageHeight 非空时，可传入独立 ScrollState 在页面外读取或恢复滚动位置。 */
+    public fun item(choice: Choice<T>, content: View, scroll: ScrollState? = None) {
+        entries.add(SwipeTab(choice, content, scroll))
+    }
+    internal fun snapshot(selected: Binding<T?>): SwipeTabsInput<T> = SwipeTabsInput(
+        selected,
+        entries.toArray(),
+        this
+    )
+}
+
+internal class SwipeTab<T : Equals<T>>(
+    val choice: Choice<T>,
+    val content: View,
+    val scroll: ScrollState?
+)
+
+internal class SwipeTabsInput<T : Equals<T>>(
+    val selected: Binding<T?>,
+    val tabs: Array<SwipeTab<T>>,
+    val options: SwipeableTabsBuilder<T>
+) {
+    val pages = enabledPages()
+    init {
+        choiceSource(Array<Choice<T>>(tabs.size) { index -> tabs[index].choice })
+        checkTouchLength(options.spacing, "page spacing")
+        checkTouchLength(options.minimumTabWidth, "minimum tab width", 44.0)
+        checkTouchLength(options.dragThreshold, "drag threshold", 1.0)
+        checkTouchLength(options.systemEdge, "system edge")
+        checkTouchLength(options.projectionSeconds, "projection time")
+        when (options.pageHeight) {
+            case Some(val height) -> checkTouchLength(height, "page height", 1.0)
+            case None -> {}
+        }
+    }
+    private fun enabledPages(): Array<Long> {
+        val visible = ArrayList<Long>()
+        for (i in 0L..<tabs.size)
+            if (tabs[i].choice.enabled) visible.add(i)
+        return visible.toArray()
+    }
+    fun index(value: T?): Long {
+        for (index in 0L..<pages.size)
+            if (Some(tabs[pages[index]].choice.value) == value) return index
+        return -1L
+    }
+    fun current(): Long = if (pages.size == 0L) -1L else max(0L, index(selected.value))
+    fun displayed(): T? {
+        val page = current()
+        return if (page < 0L) None else Some(tabs[pages[page]].choice.value)
+    }
+    fun choose(index: Long) {
+        if (!options.enabled || index < 0L || index >= pages.size) return
+        val choice = tabs[pages[index]].choice
+        val next = Some(choice.value)
+        if (selected.value == next) return
+        selected.value = next
+        if (selected.value == next) options.onValueChange(choice.value)
+    }
+}
+
+/** 同一份受控选择供页签、横向翻页及程序化 CarouselHandle 使用。 */
+public fun <T : Equals<T>> swipeableTabs(
+    selected: Binding<T?>,
+    configure: SwipeableTabsBuilder<T>.() -> Unit
+): View {
+    val builder = SwipeableTabsBuilder<T>()
+    builder.configure()
+    return component(
+        builder.snapshot(selected),
+        { props, scope -> SwipeableTabs(props, scope) },
+        builder.key
+    )
+}
+
+private class SwipeableTabs<T : Equals<T>>(
+    private val props: Props<SwipeTabsInput<T>>,
+    scope: ComponentScope
+) : Component(scope) {
+    private val local = CarouselHandle()
+    private val headerScroll = ScrollState()
+    private fun activate(value: T?) {
+        val input = props.value
+        val page = input.index(value)
+        if (page < 0L || !input.options.enabled) return
+        val handle = input.options.handle ?: local
+        if (handle.isAttached && handle.snapPositions.size == input.pages.size)
+            handle.scrollTo(page)
+        else
+            input.choose(page)
+    }
+    public override fun render(): View {
+        val input = props.value
+        val options = input.options
+        if (input.tabs.size == 0L) return empty()
+        val theme = touchTheme(scope)
+        val pager = options.handle ?: local
+        val page = input.current()
+        val active = if (page < 0L) -1L else input.pages[page]
+        val owner = this
+        val labels = tabs(binding({ props.value.displayed() }, { value -> activate(value) })) {
+            enabled = options.enabled
+            semantics = options.semantics
+            activation = options.activation
+            loop = false
+            spacing = 0.0
+            listStyle { background(None) }
+            for (i in 0L..<input.tabs.size) {
+                val tab = input.tabs[i]
+                val chosen = active == i
+                val caption = label(tab.choice.label) {
+                    settings {
+                        alignment = TextAlignment.Center
+                        maxLines = Some(1L)
+                    }
+                    style {
+                        weight = Some(if (chosen) 600 else 500)
+                        color = Some(
+                            if (chosen)
+                                theme.tokens.palette.background.foreground
+                            else
+                                theme.tokens.palette.muted.foreground
+                        )
+                    }
+                }
+                item(tab.choice, empty()) {
+                    trigger(element({ scope -> TabCaption(scope) }, [caption]))
+                    triggerStyle {
+                        surface {
+                            padding = Some(Insets())
+                            minimumSize = Some(Size(0.0, 44.0))
+                            style {
+                                background(None)
+                                border(None)
+                                corners(Corners.all(22.0))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val track = element(
+            TabTrackInput(theme, options.variant, input.pages, active, pager, headerScroll),
+            { props, scope -> TabTrack(props, scope) },
+            [labels]
+        )
+        val bar = scrollArea(track) {
+            axes = ScrollAxes.Horizontal
+            state = Some(owner.headerScroll)
+            focus = FocusOptions(tabStop = false)
+            scrollbars = ScrollbarVisibility.Hidden
+        }
+        val header = element(
+            TabWidths(
+                input.tabs.size,
+                options.minimumTabWidth,
+                theme.tokens.typography.action.fontSize
+            ),
+            { props, scope -> TabWidthProvider(props, scope) },
+            [bar]
+        )
+        if (input.pages.size == 0L) return header
+        val body = carousel {
+            enabled = options.enabled
+            dragThreshold = options.dragThreshold
+            projectionSeconds = options.projectionSeconds
+            spacing = 0.0
+            previous { visible = false }
+            next { visible = false }
+            viewport { padding = 0.0 }
+            handle = Some(pager)
+            selected = Some(
+                binding(
+                    { owner.props.value.current() },
+                    { index -> owner.props.value.choose(index) }
+                )
+            )
+            onDragCancel = options.onDragCancel
+            for (index in input.pages) {
+                val tab = input.tabs[index]
+                val content = when (options.pageHeight) {
+                    case Some(val extent) ->
+                        scrollArea(tab.content) {
+                            state = tab.scroll
+                            height = Some(extent)
+                            touchScroll = TouchScrollOptions(
+                                threshold = options.dragThreshold, claimAtBoundary = false
+                            )
+                        }
+                    case None -> tab.content
+                }
+                item(tab.choice.key, content)
+            }
+        }
+        val guarded = element(
+            EdgeGuardInput(options.systemEdge, options.dragThreshold),
+            { props, scope -> PagerEdgeGuard(props, scope) },
+            [body]
+        )
+        return column {
+            spacing = options.spacing
+            alignment = CrossAlignment.Stretch
+            item(header) { shrink = 0.0 }
+            item(guarded) { grow = 1.0 }
+        }
+    }
+}
+
+private struct TabWidths(val count: Long, val minimum: Double, val font: Double)
+
+private struct TabBounds(
+    val width: Double,
+    val slot: Double,
+    val padding: Double,
+    val viewport: Double
+)
+
+private class TabWidthProvider(private val props: Props<TabWidths>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val input = props.value
+        val padding = input.font * 3.0 / 14.0
+        val viewport = constraints.maxWidth ?: max(constraints.minWidth, 320.0)
+        val slot = max(input.minimum, (viewport - padding * 2.0) / input.count.toDouble())
+        val bounds = TabBounds(
+            slot * input.count.toDouble() + padding * 2.0,
+            slot,
+            padding,
+            viewport
+        )
+        val measured = context
+            .measureChild(0L, Constraints(viewport, Some(viewport)), LayoutInput(bounds))
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(measured, Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        context.children()
+    }
+}
+
+private class TabCaption(scope: ComponentScope) : Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val width = context.input<TabBounds>().slot
+        val child = context.measureChild(0L, Constraints(maxWidth = Some(max(0.0, width - 16.0))))
+        val size = constraints.constrain(Size(width, max(44.0, child.size.height + 8.0)))
+        context
+            .placeChild(
+                0L,
+                Point(
+                    (size.width - child.size.width) / 2.0, (size.height - child.size.height) / 2.0
+                )
+            )
+        return LayoutResult(LayoutMetrics(size), Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        context.children()
+    }
+}
+
+/** 从实际页吸附位置映射到标题序号。禁用页保留标题，不占可滑动的页面。 */
+internal fun swipeTabPosition(
+    pages: Array<Long>,
+    snaps: Array<Double>,
+    offset: Double,
+    active: Long
+): Double {
+    if (pages.size == 0L || snaps.size != pages.size || !offset.isFinite()) return active.toDouble()
+    if (offset <= snaps[0L]) return pages[0L].toDouble()
+    for (index in 1L..<snaps.size) {
+        if (offset > snaps[index]) continue
+        val width = snaps[index] - snaps[index - 1L]
+        if (width <= 0.0) return active.toDouble()
+        val fraction = (offset - snaps[index - 1L]) / width
+        return pages[index - 1L].toDouble() +
+            (pages[index] - pages[index - 1L]).toDouble() *
+            fraction
+    }
+    return pages[pages.size - 1L].toDouble()
+}
+
+private class TabTrackInput(
+    val theme: TouchTheme,
+    val variant: TabsVariant,
+    val pages: Array<Long>,
+    val active: Long,
+    val handle: CarouselHandle,
+    val scroll: ScrollState
+)
+
+private class TabTrack(private val props: Props<TabTrackInput>, scope: ComponentScope) :
+    Element<TabBounds>(scope) {
+    private var lastTarget = -1.0
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        TabBounds
+    > {
+        val bounds = context.input<TabBounds>()
+        val child = context.measureChild(0L, Constraints(bounds.width, Some(bounds.width)))
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, bounds)
+    }
+    public override fun scene(context: SceneContext, layout: TabBounds) {
+        val input = props.value
+        val palette = input.theme.tokens.palette
+        val line = input.variant == TabsVariant.Line
+        val rtl = context.layoutDirection == LayoutDirection.Rtl
+        val height = context.size.height
+        val width = context.size.width
+        val active = swipeTabPosition(
+            input.pages, input.handle.snapPositions, input.handle.position, input.active
+        )
+        val logical = layout.padding + layout.slot * active
+        val start = if (rtl) width - logical - layout.slot else logical
+        context
+            .draw { paint ->
+                if (!line)
+                    paint
+                        .canvas
+                        .drawRoundRect(
+                            Rect(0.0, 0.0, width, height),
+                            height / 2.0, height / 2.0, Paint(palette.muted.background)
+                        )
+                if (input.active >= 0L) {
+                    if (line) {
+                        val marker = Rect(
+                            start + 10.0,
+                            max(0.0, height - 3.0),
+                            layout.slot - 20.0,
+                            3.0
+                        )
+                        paint
+                            .canvas
+                            .drawRoundRect(marker, 1.5, 1.5, Paint(palette.primary.background))
+                    } else {
+                        val marker = Rect(
+                            start, layout.padding, layout.slot,
+                            max(0.0, height - layout.padding * 2.0)
+                        )
+                        paint
+                            .canvas
+                            .drawRoundRect(
+                                marker, height / 2.0, height / 2.0,
+                                Paint(palette.background.background)
+                            )
+                    }
+                }
+            }
+        context.children()
+        val targetStart = layout.padding + layout.slot * input.active.toDouble()
+        val physical = if (rtl) width - targetStart - layout.slot else targetStart
+        val target = min(
+            max(0.0, width - layout.viewport),
+            max(0.0, physical + (layout.slot - layout.viewport) / 2.0)
+        )
+        if (input.active >= 0L && lastTarget != target)
+            context
+                .onFrameComplete { frame ->
+                    if (frame.submission == FrameSubmission.Accepted) {
+                        lastTarget = target
+                        if (input.scroll.offset.x != target)
+                            input.scroll.scrollTo(Point(target, 0.0))
+                    }
+                }
+    }
+}
+
+private struct EdgeGuardInput(val edge: Double, val threshold: Double)
+
+private class PagerEdgeGuard(private val props: Props<EdgeGuardInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private var contact: ContactId? = None
+    private var start: LogicalPosition? = None
+    private val area = scope.createArea()
+    init {
+        scope.routeChildren(area)
+        area.scope.captureHandler = { context, event ->
+            when (event) {
+                case Contact(InputContactEvent.Began(val sample)) -> {
+                    val point = sample.pointer.logicalPosition
+                    val size = scope.nativeWindow.metrics?.logicalSize
+                    if (size != None && !touchInsideEdges(point.x, size!!.width, props.value.edge)
+                    ) {
+                        contact = Some(sample.id)
+                        start = Some(point)
+                    } else
+                        contact = None
+                }
+
+                case Contact(InputContactEvent.Moved(val sample)) -> {
+                    if (contact == Some(sample.id)) {
+                        val point = sample.pointer.logicalPosition
+                        val dx = abs(point.x - start!!.x)
+                        val dy = abs(point.y - start!!.y)
+                        if (max(dx, dy) >= props.value.threshold) {
+                            // 只撤销边缘横拖的默认动作。轻点和竖滑仍由内层控件响应。
+                            if (dx >= dy) context.preventDefault()
+                            contact = None
+                        }
+                    }
+                }
+
+                case Contact(InputContactEvent.Ended(_)) -> contact = None
+                case Contact(InputContactEvent.Cancelled(_, _, _)) -> contact = None
+                else -> {}
+            }
+        }
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        context.place(area, Rect(0.0, 0.0, context.size.width, context.size.height))
+        context.children()
+    }
+}

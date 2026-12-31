@@ -1,0 +1,86 @@
+package scoop.examples.mobile
+
+import scoop.datetime.*
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.mobile.*
+
+public fun wheelsDemo(): View = component(Unit, { _, mount -> WheelExamples(mount) })
+
+private fun twoDigits(n: Int): String = if (n < 10) "0" + n.toString() else n.toString()
+
+private fun hourMinute(value: LocalTime): String = twoDigits(value.hour) +
+    ":" +
+    twoDigits(value.minute)
+
+private fun wheelHeading(title: String, detail: String): View = row {
+    alignment = CrossAlignment.Center
+    justify = MainAlignment.SpaceBetween
+    spacing = 8.0
+    typography(title, TypographyRole.Large)
+    typography(detail, TypographyRole.Muted)
+}
+
+private class WheelExamples(scope: ComponentScope) : Component(scope) {
+    private val appointment = state(LocalDateTime(2028, 3, 15, 9, 30))
+    private val range = WheelDateTimeRange(
+        LocalDateTime(2026, 1, 1, 8, 0),
+        LocalDateTime(2030, 12, 31, 18, 0),
+        5
+    )
+    private val weekdays = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+    private val reminder = state(LocalTime(8, 15))
+    private val repeat = state(2L)
+    private val frequencies = ["仅一次", "每天", "工作日", "每周", "每月"]
+    private val hours = state(1L)
+    private val minutes = state(3L)
+    private val duration = state("1 小时 15 分钟")
+    private val shortWheel = WheelOptions(visibleCount = 3L)
+    public override fun render(): View {
+        val weekday = weekdays[appointment.value.date.dayOfWeek.isoDayNumber.toLong() - 1L]
+        val field = dateTimePicker(appointment.binding(), range) {
+            title = "调整预约时间"
+            confirmLabel = "保存"
+            format = Some { value -> value.date.toString() + "  " + hourMinute(value.time) }
+        }
+        val combined = wheelDateTimePicker(
+            appointment.binding(), range, WheelDateTimeOptions(
+                columns = WheelDateColumns.YearMonthDay
+            )
+        )
+        val alarm = wheelTimePicker(
+            reminder.binding(), minuteStep = 5, clock = TimePickerClock.Hour12, options = shortWheel
+        )
+        val interval = wheelPickerGroup(
+            [
+                WheelColumn("小时", hours.binding(), 13L) { i -> i.toString() + " 小时" },
+                WheelColumn("分钟", minutes.binding(), 12L) { i -> (i * 5L).toString() + " 分钟" }
+            ], shortWheel
+        ) { selected ->
+            duration.value = selected[0L].toString() +
+                " 小时 " +
+                (selected[1L] * 5L).toString() +
+                " 分钟"
+        }
+        val frequency = wheelPicker(WheelColumn("重复", repeat.binding(), frequencies), shortWheel)
+        val clockText = hourMinute(reminder.value)
+        val durationText = duration.value
+        val frequencyText = frequencies[repeat.value]
+        return column {
+            alignment = CrossAlignment.Stretch
+            spacing = 16.0
+            add(wheelHeading("预约时间", weekday))
+            add(combined)
+            add(field)
+            separator()
+            add(wheelHeading("每日提醒", clockText))
+            add(alarm)
+            separator()
+            add(wheelHeading("专注时长", durationText))
+            add(interval)
+            separator()
+            add(wheelHeading("重复", frequencyText))
+            add(frequency)
+        }
+    }
+}

@@ -1,0 +1,228 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.ui.*
+import scoop.ui.component.*
+
+public enum NavigationColumn {
+    Sidebar, Content, Detail
+}
+
+public enum ColumnVisibility {
+    Automatic, DetailOnly, DoubleColumn, All
+}
+
+/** The preferred collapsed column is retained even while all columns are visible. */
+public class NavigationSplitState public constructor(
+    preferred: NavigationColumn = NavigationColumn.Sidebar,
+    visibility: ColumnVisibility = ColumnVisibility.Automatic
+) {
+    public val preferred: State<NavigationColumn> = state(preferred)
+    public val visibility: State<ColumnVisibility> = state(visibility)
+    public fun show(column: NavigationColumn) {
+        preferred.value = column
+        if (visibility.value == ColumnVisibility.DetailOnly && column != NavigationColumn.Detail)
+            visibility.value = ColumnVisibility.Automatic
+    }
+    /** Pass true if the split has a middle column. A false return delegates system back to the host. */
+    public fun back(hasContent: Boolean = false): Boolean {
+        if (visibility.value == ColumnVisibility.DetailOnly) {
+            visibility.value = ColumnVisibility.Automatic
+            return true
+        }
+        when (preferred.value) {
+            case Sidebar -> return false
+            case Content -> show(NavigationColumn.Sidebar)
+            case Detail ->
+                show(if (hasContent) NavigationColumn.Content else NavigationColumn.Sidebar)
+        }
+        return true
+    }
+}
+
+public class SplitColumns public constructor(
+    public val breakpoints: MobileBreakpoints = MobileBreakpoints(),
+    public val sidebarWidth: Double = 280.0,
+    public val contentWidth: Double = 320.0,
+    public val minimumDetail: Double = 320.0,
+    public val spacing: Double = 16.0
+) {
+    init {
+        layoutCheck(
+            extent(sidebarWidth) > 0.0 && extent(contentWidth) > 0.0 && extent(minimumDetail) > 0.0,
+            "pane widths must be positive"
+        )
+        extent(spacing)
+    }
+    /** Width is local to this split, which can be narrower than the window. Explicit modes still honor minimum widths. */
+    public fun visibleColumns(
+        width: Double,
+        hasContent: Boolean,
+        preferred: NavigationColumn,
+        visibility: ColumnVisibility = ColumnVisibility.Automatic
+    ): Array<NavigationColumn> {
+        extent(width)
+        val sidebar = NavigationColumn.Sidebar
+        val middle = NavigationColumn.Content
+        val detail = NavigationColumn.Detail
+        val desired = if (!hasContent && preferred == middle) sidebar else preferred
+        if (visibility == ColumnVisibility.DetailOnly) return [detail]
+        val three = sidebarWidth + contentWidth + minimumDetail + 2.0 * spacing
+        val auto = visibility == ColumnVisibility.Automatic
+        if (hasContent &&
+            visibility !=
+            ColumnVisibility.DoubleColumn &&
+            width >=
+            three &&
+            (!auto || width >= breakpoints.expanded)
+        )
+            return [sidebar, middle, detail]
+        val useLeadingPair = hasContent && desired != detail
+        val leading = if (hasContent && !useLeadingPair) middle else sidebar
+        val trailing = if (useLeadingPair) middle else detail
+        val needed = (if (leading == middle) contentWidth else sidebarWidth) +
+            spacing +
+            (if (useLeadingPair) contentWidth else minimumDetail)
+        if (width >= needed && (!auto || width >= breakpoints.wide)) return [leading, trailing]
+        return [desired]
+    }
+}
+
+private class SplitInput(
+    val columns: SplitColumns,
+    val preferred: NavigationColumn,
+    val visibility: ColumnVisibility,
+    val middle: Boolean
+)
+
+private class SplitInk(private val props: Props<SplitInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val p = props.value
+        val widths = p.columns
+        val width = constraints.maxWidth ?: bigger(constraints.minWidth, widths.minimumDetail)
+        val visible = widths.visibleColumns(width, p.middle, p.preferred, p.visibility)
+        val rtl = context.layoutDirection == LayoutDirection.Rtl
+        var start = 0.0
+        var height = 0.0
+        val shown = MutableArray<Boolean>(3L) { _ -> false }
+        for (i in 0L..<visible.size) {
+            val pane = visible[i]
+            val index = when (pane) {
+                case Sidebar -> 0L;
+                case Content -> 1L;
+                case Detail -> 2L
+            }
+            shown[index] = true
+            val allocated = if (i + 1L == visible.size)
+                bigger(0.0, width - start)
+            else if (pane == NavigationColumn.Sidebar) widths.sidebarWidth else widths.contentWidth
+            val child = context
+                .measureChild(
+                    index,
+                    Constraints(
+                        allocated, Some(allocated),
+                        constraints.maxHeight ?: constraints.minHeight, constraints.maxHeight
+                    )
+                )
+            height = bigger(height, child.size.height)
+            context.placeChild(index, Point(if (rtl) width - start - allocated else start, 0.0))
+            start += allocated + widths.spacing
+        }
+        for (i in 0L..<3L)
+            if (!shown[i]) context.skipChild(i, hidden = true)
+        return LayoutResult(LayoutMetrics(constraints.constrain(Size(width, height))), Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        context.clipRect(Rect(0.0, 0.0, context.size.width, context.size.height))
+        context.children()
+    }
+}
+
+private class SplitContent(
+    val state: NavigationSplitState,
+    val sidebar: View,
+    val middle: View?,
+    val detail: View,
+    val columns: SplitColumns
+)
+
+private class SplitHost(private val props: Props<SplitContent>, scope: ComponentScope) :
+    Component(scope) {
+    public override fun render(): View {
+        val p = props.value
+        val middle = when (p.middle) {
+            case None -> false;
+            case Some(_) -> true
+        }
+        return element(
+            SplitInput(p.columns, p.state.preferred.value, p.state.visibility.value, middle),
+            { input, mount -> SplitInk(input, mount) }, [p.sidebar, p.middle ?: empty(), p.detail]
+        )
+    }
+}
+
+/** Two or three panes that collapse into a one-column drill-down without remounting hidden screens. */
+public fun navigationSplitView(
+    state: NavigationSplitState,
+    sidebar: View,
+    detail: View,
+    content: View? = None,
+    columns: SplitColumns = SplitColumns(),
+    key: ViewKey = ViewKey.Position
+): View = component(
+    SplitContent(state, sidebar, content, detail, columns),
+    { props, scope -> SplitHost(props, scope) }, key
+)
+
+private class Alternatives(val breakpoint: Double, val shortHeight: Double, val landscape: Boolean)
+
+private class AdaptiveView(private val props: Props<Alternatives>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val data = props.value
+        val w = constraints.maxWidth ?: constraints.minWidth
+        val selected = if (data.landscape &&
+            when (constraints.maxHeight) {
+                case Some(val h) -> h < data.shortHeight && w > h
+                case None -> false
+            }
+        )
+            2L
+        else if (w >= data.breakpoint) 1L else 0L
+        for (i in 0L..<3L)
+            if (i != selected) context.skipChild(i, hidden = true)
+        val child = context.measureChild(selected, constraints)
+        context.placeChild(selected, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        context.children()
+    }
+}
+
+/** Choose by the local container proposal. Landscape is optional and reserved for short viewports. */
+public fun adaptiveLayout(
+    compact: View,
+    regular: View,
+    shortLandscape: View? = None,
+    breakpoints: MobileBreakpoints = MobileBreakpoints(),
+    key: ViewKey = ViewKey.Position
+): View {
+    val short = when (shortLandscape) {
+        case Some(_) -> true;
+        case None -> false
+    }
+    return element(
+        Alternatives(breakpoints.regularWidth, breakpoints.regularHeight, short),
+        { props, scope -> AdaptiveView(props, scope) }, [
+            compact,
+            regular,
+            shortLandscape ?: empty()
+        ], key
+    )
+}

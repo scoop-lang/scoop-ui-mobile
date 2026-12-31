@@ -1,0 +1,29 @@
+package scoop.examples.preview
+
+import scoop.examples.mobile.MobileGalleryScene
+import scoop.ui.*
+import scoop.window.*
+
+fun main() {
+    val gallery = MobileGalleryScene()
+    handle(Context(gallery.theme)) {
+        UiHost(onRootError = { _, error -> throw error }) { host, active, event ->
+            when (event) {
+                case Resumed -> {
+                    val window = active
+                        .createWindow(
+                            windowAttributes {
+                                this.title = "Scoop Mobile"
+                                this.size = LogicalSize(390.0, 844.0)
+                            }
+                        )
+                    host.attach(window, { mount -> gallery.root(mount) })
+                }
+
+                case Window(_, WindowEvent.CloseRequested) -> active.requestExit()
+                else -> {}
+            }
+        }
+            .use { host -> Application().run(host) }
+    }
+}

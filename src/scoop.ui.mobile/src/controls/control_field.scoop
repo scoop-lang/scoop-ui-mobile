@@ -1,0 +1,157 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.surface.FocusOrigin
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+
+/** 控制行末端的原生 Scoop UI 指示器。 */
+public enum ControlIndicator {
+    Switch, Checkbox
+}
+
+internal fun controlsThemeSource(): ThemeSource = askOrNone<Context<ThemeSource>>() ?:
+    throw MissingContextException(Some("ThemeSource is not bound"))
+
+private class FieldInput(
+    val title: String,
+    val checked: Binding<Boolean>,
+    val description: String?,
+    val indicator: ControlIndicator,
+    val enabled: Boolean,
+    val error: String?,
+    val focus: FocusHandle?
+)
+
+private class ControlField(private val props: Props<FieldInput>, scope: ComponentScope) :
+    Component(scope) {
+    private val focus = FocusHandle()
+    private val themes = controlsThemeSource()
+    public override fun render(): View {
+        val input = props.value
+        val theme = themes.read(scope)
+        val palette = theme.tokens.palette
+        val target = input.focus ?: focus
+        val semantic = ComponentSemantics(
+            name = Some(input.title), description = input.description, error = input.error
+        )
+        val marker = when (input.indicator) {
+            case Switch ->
+                switchControl(input.checked) {
+                    this.enabled = input.enabled
+                    this.invalid = input.error != None
+                    this.focus = FocusOptions(Some(target))
+                    this.semantics = semantic
+                    this.style { hitInsets = Some(Insets()) }
+                }
+            case Checkbox ->
+                checkbox(input.checked) {
+                    this.enabled = input.enabled
+                    this.invalid = input.error != None
+                    this.focus = FocusOptions(Some(target))
+                    this.semantics = semantic
+                }
+        }
+        val hidden = ComponentSemantics(hidden = true)
+        val text = column {
+            spacing = 4.0
+            label(input.title) {
+                semantics = hidden
+                style {
+                    weight = Some(500)
+                    if (!input.enabled) color = Some(palette.disabledText)
+                }
+            }
+            for (line in [input.description, input.error]) {
+                val detail = line ?: continue
+                label(detail) {
+                    semantics = hidden
+                    style {
+                        fontSize = Some(theme.tokens.typography.caption.fontSize)
+                        color = Some(
+                            if (!input.enabled)
+                                palette.disabledText
+                            else if (line == input.error)
+                                palette.destructive.background
+                            else
+                                palette.muted.foreground
+                        )
+                    }
+                }
+            }
+        }
+        return element(
+            FieldHit(input.checked, input.enabled, palette.muted.background) {
+                target.requestFocus(FocusOrigin.Pointer)
+            },
+            { current, mount -> FieldArea(current, mount) },
+            [
+                row {
+                    spacing = 12.0
+                    alignment = CrossAlignment.Center
+                    padding = Insets(4.0, 8.0, 4.0, 8.0)
+                    item(text) { grow = 1.0 }
+                    item(marker) { shrink = 0.0 }
+                }
+            ]
+        )
+    }
+}
+
+internal class FieldHit(
+    val checked: Binding<Boolean>,
+    val enabled: Boolean,
+    val highlight: Color,
+    val focus: () -> Boolean !{Throw<Throwable>}
+) {
+    fun activate() {
+        if (enabled && focus()) checked.value = !checked.value
+    }
+}
+
+private class FieldArea(private val props: Props<FieldHit>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    // 行点击区在末端控件的下方，且不在它的事件路径上，避免重复切换。
+    private val area = scope.createArea()
+    private val press = scope
+        .press(area, PressOptions(props.value.enabled)) { props.value.activate() }
+    public override fun update(): UiInvalidation {
+        area.scope.enabled = props.value.enabled
+        press.update(PressOptions(props.value.enabled)) { props.value.activate() }
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val minHeight = constraints.constrain(Size(0.0, 48.0)).height
+        val child = context.measureChild(0L, constraints.{minHeight: minHeight})
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        val bounds = Rect(0.0, 0.0, context.size.width, context.size.height)
+        context.place(area, bounds)
+        if (press.interaction.pressed)
+            context
+                .draw { p ->
+                    p.canvas.drawRoundRect(bounds, 10.0, 10.0, Paint(props.value.highlight))
+                }
+        context.children()
+    }
+}
+
+/** 整行激活同一个绑定。标题、说明和错误由末端控件一次读出。 */
+public fun controlField(
+    title: String,
+    checked: Binding<Boolean>,
+    description: String? = None,
+    indicator: ControlIndicator = ControlIndicator.Switch,
+    enabled: Boolean = true,
+    error: String? = None,
+    focus: FocusHandle? = None,
+    key: ViewKey = ViewKey.Position
+): View = component(
+    FieldInput(title, checked, description, indicator, enabled, error, focus),
+    { props, scope -> ControlField(props, scope) }, key
+)

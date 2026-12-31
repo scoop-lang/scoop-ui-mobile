@@ -1,0 +1,146 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.math.abs
+import scoop.math.min
+import scoop.ui.style.Theme
+
+private class WheelLine(val text: String, val level: Int, val layout: TextLayout)
+
+// Shaping only the visible rows bounds the cost even for date spans of several decades.
+internal class WheelText : Closeable {
+    private var theme: Theme? = None
+    private var fonts: FontCollection? = None
+    private var available = 0.0
+    private var highContrast = false
+    private var revision = 0L
+    private val lines = ArrayList<WheelLine>()
+    private val settings = paragraphStyle {
+        maxLines = Some(1L)
+        ellipsis = "…"
+        alignment = TextAlignment.Center
+    }
+    private fun layout(input: WheelInput, text: String, level: Int): TextLayout {
+        for (line in lines)
+            if (line.text == text && line.level == level) return line.layout
+        val tokens = input.metrics.theme.tokens
+        val style = tokens
+            .typography
+            .body
+            .copy {
+                fontSize = 18.0 * input.metrics.scale
+                weight = if (level == 0) 600 else 400
+                features = [FontFeature("tnum")]
+                color = when (level) {
+                    case 0 -> tokens.palette.background.foreground
+                    case 1 ->
+                        tokens
+                            .palette
+                            .background
+                            .foreground
+                            .withAlpha(if (input.metrics.highContrast) 0.9 else 0.64)
+                    case 2 ->
+                        tokens
+                            .palette
+                            .background
+                            .foreground
+                            .withAlpha(if (input.metrics.highContrast) 0.72 else 0.34)
+                    else -> tokens.palette.disabledText
+                }
+            }
+        val result = Paragraph(fonts!!, text, style, settings)
+            .use { p ->
+                val initial = p.layout(available)
+                val natural = initial.maxIntrinsicWidth + 1.0
+                // Keep short numeric labels intact on compact widths. Longer prose keeps its ellipsis.
+                if (initial.didExceedMaxLines && natural > available && natural <= available * 1.6
+                ) {
+                    initial.close()
+                    p.layout(natural)
+                } else
+                    initial
+            }
+        lines.add(WheelLine(text, level, result))
+        if (lines.size > input.metrics.options.visibleCount * 3L) lines.removeAt(0L).layout.close()
+        return result
+    }
+    fun draw(
+        canvas: Canvas,
+        input: WheelInput,
+        collection: FontCollection,
+        size: Size,
+        offset: Double,
+        focused: Boolean
+    ) {
+        if (size.width <= 10.0 || size.height <= 0.0) return
+        val metrics = input.metrics
+        val width = size.width - 10.0
+        val same = when ((theme, fonts)) {
+            case(Some(val oldTheme), Some(val oldFonts)) ->
+                oldTheme === metrics.theme && oldFonts === collection
+            else -> false
+        }
+        if (available !=
+            width ||
+            !same ||
+            revision !=
+            collection.revision ||
+            highContrast !=
+            metrics.highContrast
+        ) {
+            revision = collection.revision
+            highContrast = metrics.highContrast
+            close()
+            available = width
+            theme = Some(metrics.theme)
+            fonts = Some(collection)
+        }
+        val position = offset / metrics.height
+        val mid = wheelIndex(input.column.count, position)
+        val radius = (size.height / metrics.height * 0.5).toLong() + 1L
+        canvas.save()
+        try {
+            canvas.clipRect(Rect(0.0, 0.0, size.width, size.height))
+            for (i in mid - radius..mid + radius) {
+                if (i < 0L || i >= input.column.count) continue
+                val delta = i.toDouble() - position
+                val distance = abs(delta)
+                val level = if (!metrics.options.enabled)
+                    3
+                else if (i == mid) 0 else if (distance < 1.5) 1 else 2
+                val line = layout(input, input.column.label(i), level)
+                val zoom = 1.0 - min(0.18, distance * 0.085)
+                val y = size.height * 0.5 + delta * metrics.height
+                canvas.save()
+                try {
+                    val fit = if (line.size.width > width) width / line.size.width else 1.0
+                    canvas.translate(size.width * 0.5, y + 6.0 * metrics.scale * zoom)
+                    canvas.scale(zoom * fit, zoom * fit)
+                    canvas.drawText(line, Point(-line.size.width * 0.5, -line.alphabeticBaseline))
+                } finally {
+                    canvas.restore()
+                }
+            }
+            if (focused && metrics.options.enabled && size.height > 4.0) {
+                val h = min(metrics.height, size.height)
+                val ring = Rect(1.0, (size.height - h) * 0.5 + 1.0, size.width - 2.0, h - 2.0)
+                val r = metrics.theme.tokens.corners.medium * metrics.scale
+                canvas
+                    .drawRoundRect(
+                        ring,
+                        r,
+                        r,
+                        Paint(metrics.theme.tokens.palette.ring, PaintingStyle.Stroke, 2.0)
+                    )
+            }
+        } finally {
+            canvas.restore()
+        }
+    }
+    public override fun close() {
+        for (line in lines)
+            line.layout.close()
+        lines.clear()
+    }
+}
