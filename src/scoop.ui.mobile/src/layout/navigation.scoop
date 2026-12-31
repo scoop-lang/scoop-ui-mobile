@@ -1,0 +1,229 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.graphics.text.TextAlignment
+import scoop.icons.lucide.chevronLeft
+import scoop.icons.lucide.chevronRight
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+
+/** A stable entry, including when several screens have the same route value. */
+public class NavigationEntry<T> internal constructor(public val id: Long, public val route: T)
+
+/** Own this once per navigation flow. The root cannot be popped. */
+public class NavigationPath<T> public constructor(root: T) {
+    private var next = 1L
+    private val pages = state<Array<NavigationEntry<T>>>([NavigationEntry<T>(0L, root)])
+    public val entries: Array<NavigationEntry<T>> get() = pages.value
+    public val depth: Long get() = entries.size
+    public val current: T get() = entries[depth - 1L].route
+    public val canGoBack: Boolean get() = depth > 1L
+    private fun make(route: T): NavigationEntry<T> {
+        val id = next
+        next += 1L
+        return NavigationEntry<T>(id, route)
+    }
+    /** Returns the entry id that can later be passed to popTo. */
+    public fun push(route: T): Long {
+        val old = entries
+        val entry = make(route)
+        pages.value = Array<NavigationEntry<T>>(old.size + 1L) { i ->
+            if (i == old.size) entry else old[i]
+        }
+        return entry.id
+    }
+    public fun replace(route: T) {
+        val old = entries
+        val replacement = make(route)
+        pages.value = Array<NavigationEntry<T>>(old.size) { i ->
+            if (i + 1L == old.size) replacement else old[i]
+        }
+    }
+    /** Atomically install a deep link or a restored root-first route path. */
+    public fun reset(routes: Array<T>) {
+        layoutCheck(routes.size > 0L, "navigation requires a root")
+        pages.value = Array<NavigationEntry<T>>(routes.size) { i -> make(routes[i]) }
+    }
+    private fun truncate(count: Long): Boolean {
+        val old = entries
+        if (count < 1L || count >= old.size) return false
+        pages.value = Array<NavigationEntry<T>>(count) { i -> old[i] }
+        return true
+    }
+    /** Returns false at the root so a system back handler can bubble to its parent. */
+    public fun pop(): Boolean = truncate(depth - 1L)
+    public fun popToRoot(): Boolean = truncate(1L)
+    public fun popTo(id: Long): Boolean {
+        val old = entries
+        for (i in 0L..<old.size)
+            if (old[i].id == id) return truncate(i + 1L)
+        return false
+    }
+}
+
+private class Pages(scope: ComponentScope) : Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val top = context.childCount - 1L
+        for (i in 0L..<top)
+            context.skipChild(i, hidden = true)
+        val metrics = context.measureChild(top, constraints)
+        context.placeChild(top, Point(0.0, 0.0))
+        return LayoutResult(metrics, Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        context.children()
+    }
+}
+
+private class StackInput<T>(
+    val path: NavigationPath<T>,
+    val title: ((T) -> String !{Throw<Throwable>})?,
+    val backLabel: String,
+    val content: (T) -> View !{Throw<Throwable>}
+)
+
+private class NavigationHost<T>(private val props: Props<StackInput<T>>, scope: ComponentScope) :
+    Component(scope) {
+    public override fun render(): View {
+        val data = props.value
+        val entries = data.path.entries
+        val views = Array<View>(entries.size) { i ->
+            val entry = entries[i]
+            val body = data.content(entry.route)
+            val header = when (data.title) {
+                case None -> None
+                case Some(val name) ->
+                    Some(
+                        navigationBar(
+                            name(entry.route),
+                            onBack = if (i == 0L)
+                                None
+                            else
+                                Some {
+                                    data.path.pop();
+                                    Unit
+                                },
+                            backLabel = data.backLabel
+                        )
+                    )
+            }
+            mobileScaffold(body, header, key = ViewKey.Number(entry.id))
+        }
+        return element({ mount -> Pages(mount) }, views)
+    }
+}
+
+/** Keep previously visited screens mounted, excluding hidden screens from layout, hit-testing and accessibility. */
+public fun <T> navigationStack(
+    path: NavigationPath<T>,
+    title: ((T) -> String !{Throw<Throwable>})? = None,
+    backLabel: String = "Back",
+    key: ViewKey = ViewKey.Position,
+    content: (T) -> View !{Throw<Throwable>}
+): View = component(
+    StackInput<T>(path, title, backLabel, content),
+    { props, scope -> NavigationHost<T>(props, scope) },
+    key
+)
+
+private class Bar(private val props: Props<Double>, scope: ComponentScope) : Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val max = constraints.maxWidth
+        val bound = when (max) {
+            case None -> None;
+            case Some(val w) -> Some(w / 2.0)
+        }
+        val edges = Constraints(maxWidth = bound, maxHeight = constraints.maxHeight)
+        val a = context.measureChild(0L, edges).size
+        val b = context.measureChild(2L, edges).size
+        val side = bigger(a.width, b.width)
+        val text = context
+            .measureChild(
+                1L,
+                Constraints(
+                    maxWidth = when (max) {
+                        case None -> None
+                        case Some(val w) -> Some(bigger(0.0, w - 2.0 * side))
+                    },
+                    maxHeight = constraints.maxHeight
+                )
+            )
+            .size
+        val size = constraints
+            .constrain(
+                Size(
+                    max ?: 2.0 * side + text.width,
+                    bigger(props.value, bigger(text.height, bigger(a.height, b.height)))
+                )
+            )
+        val rtl = context.layoutDirection == LayoutDirection.Rtl
+        context
+            .placeChild(
+                0L,
+                Point(if (rtl) size.width - a.width else 0.0, (size.height - a.height) / 2.0)
+            )
+        context
+            .placeChild(
+                1L,
+                Point((size.width - text.width) / 2.0, (size.height - text.height) / 2.0)
+            )
+        context
+            .placeChild(
+                2L,
+                Point(if (rtl) 0.0 else size.width - b.width, (size.height - b.height) / 2.0)
+            )
+        return LayoutResult(LayoutMetrics(size), Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        context.children()
+    }
+}
+
+private class BackInput(val label: String, val action: () -> Unit !{Throw<Throwable>})
+
+private class Back(private val props: Props<BackInput>, scope: ComponentScope) : Component(scope) {
+    public override fun render(): View {
+        val data = props.value
+        val rtl = scope.layoutDirection == LayoutDirection.Rtl
+        return button(
+            { style -> style.icon(if (rtl) chevronRight else chevronLeft) { this.size = 20.0 } },
+            data.action
+        ) {
+            this.variant = ButtonVariant.Ghost
+            this.size = ButtonSize.Icon
+            this.style { this.surface { this.minimumSize = Some(Size(44.0, 44.0)) } }
+            this.semantics = ComponentSemantics(name = Some(data.label))
+        }
+    }
+}
+
+/** The title stays centered on the screen even if the leading and trailing items have different widths. */
+public fun navigationBar(
+    title: String,
+    onBack: (() -> Unit !{Throw<Throwable>})? = None,
+    trailing: View? = None,
+    backLabel: String = "Back",
+    minimumHeight: Double = 52.0,
+    key: ViewKey = ViewKey.Position
+): View {
+    val start = when (onBack) {
+        case None -> empty()
+        case Some(val go) ->
+            component(BackInput(backLabel, go), { props, scope -> Back(props, scope) })
+    }
+    val text = typography(title, TypographyRole.Large) {
+        this.selectable = false
+        this.settings { this.alignment = TextAlignment.Center }
+    }
+    return element(
+        extent(minimumHeight),
+        { props, scope -> Bar(props, scope) },
+        [start, text, trailing ?: empty()],
+        key
+    )
+}

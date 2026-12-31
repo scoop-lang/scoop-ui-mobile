@@ -1,0 +1,240 @@
+package scoop.ui.mobile
+
+import scoop.datetime.*
+import scoop.text.trim
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.TimePickerClock
+
+/** Date uses a single, lazily formatted day column. YearMonthDay uses three linked columns. */
+public enum WheelDateColumns {
+    Date, YearMonthDay
+}
+
+/** Column labels double as accessible names. A formatter can supply localized dates. */
+public class WheelLabels public constructor(
+    public val date: String = "日期",
+    public val year: String = "年",
+    public val month: String = "月",
+    public val day: String = "日",
+    public val hour: String = "小时",
+    public val minute: String = "分钟",
+    public val period: String = "时段",
+    public val am: String = "上午",
+    public val pm: String = "下午",
+    public val formatDate: (LocalDate) -> String !{Throw<Throwable>} = { day -> day.toString() }
+) {
+    init {
+        if (am.trim().byteLength == 0L || pm.trim().byteLength == 0L || am.trim() == pm.trim())
+            throw IllegalArgumentException(Some("wheel requires distinct period labels"))
+    }
+}
+
+/** Inclusive civil date-time bounds. Steps start at minute zero in each hour. */
+public class WheelDateTimeRange public constructor(
+    public val minimum: LocalDateTime,
+    public val maximum: LocalDateTime,
+    public val minuteStep: Int = 1
+) {
+    init {
+        if (minimum >
+            maximum ||
+            minuteStep <
+            1 ||
+            minuteStep >
+            59 ||
+            minimum.second !=
+            0 ||
+            minimum.nanosecond !=
+            0 ||
+            maximum.second !=
+            0 ||
+            maximum.nanosecond !=
+            0
+        )
+            throw IllegalArgumentException(Some("invalid minute-precision wheel range or step"))
+    }
+    /** Last selectable minute at or before maximum. */
+    public val last: LocalDateTime = maximum -
+        Duration.minutes((maximum.minute % minuteStep).toLong())
+    init {
+        if (last < minimum)
+            throw IllegalArgumentException(Some("no selectable minute within range"))
+    }
+    /** First selectable minute at or after minimum. */
+    public val first: LocalDateTime = firstMinute(minimum, minuteStep)
+    /** Whether all fields can be represented exactly by this picker. */
+    public fun accepts(value: LocalDateTime): Boolean = value >=
+        first &&
+        value <=
+        last &&
+        value.second ==
+        0 &&
+        value.nanosecond ==
+        0 &&
+        value.minute %
+        minuteStep ==
+        0
+    /** Explicitly round down to a visible minute and clamp to the selectable range. */
+    public fun constrain(value: LocalDateTime): LocalDateTime {
+        if (value < first) return first
+        if (value > last) return last
+        if (value.second == 0 && value.nanosecond == 0 && value.minute % minuteStep == 0)
+            return value
+        return LocalDateTime(
+            value.date,
+            LocalTime(value.hour, value.minute - value.minute % minuteStep)
+        )
+    }
+}
+
+private fun firstMinute(value: LocalDateTime, step: Int): LocalDateTime {
+    val remainder = value.minute % step
+    if (remainder == 0) return value
+    val delta = if (value.minute + step - remainder >= 60) 60 - value.minute else step - remainder
+    return value + Duration.minutes(delta.toLong())
+}
+
+internal fun wheelDigits(value: Long): String = if (value < 10L)
+    "0" + value.toString()
+else
+    value.toString()
+
+internal enum WheelPart {
+    Year, Month, Day, Date, Hour, Minute, Period
+}
+
+private struct WheelSpan(val lower: Long, val selected: Long, val upper: Long) {
+    val index: Long get() = selected - lower
+    val count: Long get() = upper - lower + 1L
+}
+
+// Compute each range from the latest binding, so simultaneous gestures never replace a sibling's edit.
+internal class WheelCalendar(
+    private val value: Binding<LocalDateTime>,
+    private val range: WheelDateTimeRange,
+    private val clock: TimePickerClock,
+    private val labels: WheelLabels
+) {
+    private val half: Boolean get() = clock == TimePickerClock.Hour12
+    private fun span(part: WheelPart, now: LocalDateTime): WheelSpan {
+        val lo = range.first
+        val hi = range.last
+        val sameFirst = lo.date == now.date
+        val sameLast = hi.date == now.date
+        val startHour = if (sameFirst) lo.hour else 0
+        val endHour = if (sameLast) hi.hour else 23
+        return when (part) {
+            case Date ->
+                WheelSpan(lo.date.toEpochDays(), now.date.toEpochDays(), hi.date.toEpochDays())
+            case Year -> WheelSpan(lo.year.toLong(), now.year.toLong(), hi.year.toLong())
+            case Month ->
+                WheelSpan(
+                    if (lo.year == now.year) lo.monthNumber.toLong() else 1L,
+                    now.monthNumber.toLong(),
+                    if (hi.year == now.year) hi.monthNumber.toLong() else 12L
+                )
+            case Day ->
+                WheelSpan(
+                    if (lo.date.yearMonth == now.date.yearMonth) lo.dayOfMonth.toLong() else 1L,
+                    now.dayOfMonth.toLong(),
+                    if (hi.date.yearMonth == now.date.yearMonth)
+                        hi.dayOfMonth.toLong()
+                    else
+                        now.date.yearMonth.lengthOfMonth.toLong()
+                )
+            case Period ->
+                WheelSpan(
+                    (startHour / 12).toLong(),
+                    (now.hour / 12).toLong(),
+                    (endHour / 12).toLong()
+                )
+            case Hour ->
+                WheelSpan(
+                    if (half && now.hour >= 12 && startHour < 12) 12L else startHour.toLong(),
+                    now.hour.toLong(),
+                    if (half && now.hour < 12 && endHour >= 12) 11L else endHour.toLong()
+                )
+            case Minute ->
+                WheelSpan(
+                    if (sameFirst && lo.hour == now.hour)
+                        (lo.minute / range.minuteStep).toLong()
+                    else
+                        0L,
+                    (now.minute / range.minuteStep).toLong(),
+                    if (sameLast && hi.hour == now.hour)
+                        (hi.minute / range.minuteStep).toLong()
+                    else
+                        (59 / range.minuteStep).toLong()
+                )
+        }
+    }
+    private fun replace(part: WheelPart, n: Long) {
+        val now = value.value
+        val limit = span(part, now)
+        val requested = if (n < limit.lower)
+            limit.lower
+        else if (n > limit.upper) limit.upper else n
+        val next = when (part) {
+            case Date -> LocalDateTime(LocalDate.fromEpochDays(requested), now.time)
+            case Year -> LocalDateTime(now.date.plusYears(requested - now.year.toLong()), now.time)
+            case Month ->
+                LocalDateTime(now.date.plusMonths(requested - now.monthNumber.toLong()), now.time)
+            case Day -> LocalDateTime(now.date.yearMonth.atDay(requested.toInt()), now.time)
+            case Hour -> LocalDateTime(now.date, LocalTime(requested.toInt(), now.minute))
+            case Minute ->
+                LocalDateTime(now.date, LocalTime(now.hour, requested.toInt() * range.minuteStep))
+            case Period ->
+                LocalDateTime(
+                    now.date,
+                    LocalTime(now.hour % 12 + requested.toInt() * 12, now.minute)
+                )
+        }
+        val bounded = range.constrain(next)
+        if (bounded != value.value) value.value = bounded
+    }
+    private fun label(part: WheelPart, n: Long): String = when (part) {
+        case Date -> labels.formatDate(LocalDate.fromEpochDays(n))
+        case Hour -> wheelDigits(if (half) (n + 11L) % 12L + 1L else n)
+        case Minute -> wheelDigits(n * range.minuteStep.toLong())
+        case Period -> if (n == 0L) labels.am else labels.pm
+        case Year -> n.toString()
+        else -> wheelDigits(n)
+    }
+    private fun column(part: WheelPart, name: String, weight: Double = 1.0): WheelColumn {
+        val items = span(part, value.value)
+        val index = binding<Long>(
+            { span(part, value.value).index },
+            { i -> replace(part, items.lower + i) }
+        )
+        val separator = when (part) {
+            case Minute -> WheelSeparator.Colon
+            case Month -> WheelSeparator.Slash
+            case Day -> WheelSeparator.Slash
+            else -> WheelSeparator.None
+        }
+        return WheelColumn(name, index, items.count, weight, separator) { i ->
+            label(part, items.lower + i)
+        }
+    }
+    fun columns(mode: WheelDateColumns?): Array<WheelColumn> {
+        if (!range.accepts(value.value))
+            throw IllegalArgumentException(Some("wheel value is outside its range or minute grid"))
+        val result = ArrayList<WheelColumn>()
+        when (mode) {
+            case Some(WheelDateColumns.Date) -> result.add(column(WheelPart.Date, labels.date, 2.8))
+
+            case Some(WheelDateColumns.YearMonthDay) -> {
+                result.add(column(WheelPart.Year, labels.year, 1.5))
+                result.add(column(WheelPart.Month, labels.month))
+                result.add(column(WheelPart.Day, labels.day))
+            }
+
+            case None -> Unit
+        }
+        result.add(column(WheelPart.Hour, labels.hour))
+        result.add(column(WheelPart.Minute, labels.minute))
+        if (half) result.add(column(WheelPart.Period, labels.period, 1.2))
+        return result.toArray()
+    }
+}

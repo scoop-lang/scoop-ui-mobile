@@ -1,0 +1,349 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.math.abs
+import scoop.math.round
+import scoop.platform.time.MonotonicTimeSource
+import scoop.platform.system.OperatingSystem
+import scoop.platform.system.operatingSystem
+import scoop.surface.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.style.MotionPreference
+import scoop.window.*
+import scoop.window.accessibility.*
+
+internal fun wheelIndex(count: Long, position: Double): Long {
+    if (position <= 0.0) return 0L
+    if (position >= (count - 1L).toDouble()) return count - 1L
+    return round(position).toLong()
+}
+
+internal fun wheelKey(key: LogicalKey, current: Long, count: Long, page: Long): Long? {
+    val requested = when (key) {
+        case Named(NamedKey.ArrowUp) -> current - 1L
+        case Named(NamedKey.ArrowDown) -> current + 1L
+        case Named(NamedKey.PageUp) -> current - page
+        case Named(NamedKey.PageDown) -> current + page
+        case Named(NamedKey.Home) -> 0L
+        case Named(NamedKey.End) -> count - 1L
+        else -> return None
+    }
+    return Some(wheelIndex(count, requested.toDouble()))
+}
+
+// A numeric range and a text value are mutually exclusive in scoop.window.
+// Keep the actual label in the name on systems using numeric adjustment.
+internal fun wheelProperties(
+    column: WheelColumn,
+    selected: Long,
+    enabled: Boolean,
+    system: OperatingSystem
+): SemanticProperties {
+    val text = column.label(selected)
+    val spokenValue = system == OperatingSystem.Darwin
+    val name = if (spokenValue) column.name else column.name + " " + text
+    val range = if (spokenValue)
+        None
+    else
+        Some(
+            SemanticValueRange(
+                0.0, (column.count - 1L).toDouble(), selected.toDouble(), 1.0
+            )
+        )
+    return SemanticProperties(
+        name = Some(name), value = if (spokenValue) Some(text) else None, enabled = enabled,
+        orientation = Some(SemanticOrientation.Vertical), range = range
+    )
+}
+
+/** One mounted, adjustable wheel. Touch and wheel input use the host's scrolling physics. */
+public class WheelPicker internal constructor(
+    private val props: Props<WheelInput>,
+    scope: ComponentScope
+) : Element<Unit>(scope) {
+    private var selected = props.value.selected
+    private var wasEnabled = true
+    private var count = props.value.column.count
+    private var cell = props.value.metrics.height
+    private val scroll = ScrollState(Point(0.0, selected.toDouble() * cell))
+    private val viewport = scope.scrollViewport(scroll)
+    private val area = scope
+        .createArea(focusable = true) { context, event -> observe(context, event) }
+    private val focus = scope.focusTarget(area)
+    private val pan = scope.scrollPan(area, viewport, ScrollAxes.Vertical, ScrollChain.Contain)
+    private var startY = 0.0
+    private val drag = scope.drag(area, mouseOptions()) { event -> mouse(event) }
+    private var tap: Double? = None
+    private val press = scope.press(area) { tapped() }
+    private val semantics = scope.semantics(SemanticRole.Slider)
+    private val text = scope.resource { WheelText() }
+    private var active = false
+    private var changed = false
+    private var centering = false
+    private val snap = scope.createDeadline { finish() }
+    private val enabled: Boolean get() = props.value.metrics.options.enabled
+    init {
+        semantics.bindFocus(Some(focus))
+        viewport.physics = ScrollPhysicsOptions(
+            ScrollBoundary.Hard,
+            inertia = ScrollInertiaOptions(deceleration = 3600.0, maxVelocity = 2800.0)
+        )
+        scope.resource { area.scope.addDefaultAction { context, event -> handle(context, event) } }
+        scope
+            .resource {
+                scroll
+                    .observeIntent { intent ->
+                        when (intent) {
+                            case User(_) -> {
+                                if (enabled) {
+                                    begin()
+                                    centering = false
+                                    later(90L)
+                                }
+                            }
+
+                            else -> Unit
+                        }
+                    }
+            }
+    }
+    private fun mouseOptions(): DragOptions = DragOptions(
+        DragAxis.Vertical,
+        enabled = enabled && props.value.column.count > 1L,
+        contacts = false
+    )
+    private fun mouse(event: DragEvent) {
+        when (event) {
+            case Started(val sample) -> {
+                tap = None
+                startY = scroll.offset.y
+                scroll.scrollTo(Point(0.0, startY - sample.displacement), ScrollOrigin.User)
+            }
+
+            case Moved(val sample) ->
+                scroll.scrollTo(Point(0.0, startY - sample.displacement), ScrollOrigin.User)
+            case Ended(_) -> later(0L)
+            case Cancelled(_, _) -> if (active && scope.isMounted) later(0L)
+        }
+    }
+    private fun observe(context: RoutedEventContext, event: InputEvent) {
+        if (context.phase == RoutedPhase.Notification) {
+            when (event) {
+                case FocusChanged(_) -> {
+                    if (scope.isMounted) scope.requestFrame()
+                }
+
+                case FocusVisibilityChanged(_) -> {
+                    if (scope.isMounted) scope.requestFrame()
+                }
+
+                else -> Unit
+            }
+            return
+        }
+        when (event) {
+            case Pointer(InputPointerEvent.Button(_, MouseButton.Left, ElementState.Pressed, _)) ->
+                tap = context.localPosition?.y
+            case Contact(InputContactEvent.Began(_)) -> tap = context.localPosition?.y
+            case Keyboard(_) -> tap = None
+            else -> Unit
+        }
+    }
+    private fun tapped() {
+        val y = tap ?: return
+        tap = None
+        val row = (scroll.offset.y + y - scroll.viewport.height * 0.5) / cell
+        if (row < -0.5 || row > count.toDouble() - 0.5) return
+        focus.handle.requestFocus(FocusOrigin.Pointer)
+        choose(wheelIndex(count, row))
+    }
+    private fun handle(context: RoutedEventContext, event: InputEvent) {
+        if (!enabled) return
+        when (event) {
+            case Pointer(InputPointerEvent.Wheel(_, _, val phase, val momentum)) ->
+                if (count > 1L)
+                    viewport
+                        .consumeScroll(
+                            context,
+                            cell,
+                            ScrollAxes.Vertical,
+                            ScrollChain.Contain,
+                            phase,
+                            momentum
+                        )
+
+            case Keyboard(val key) -> {
+                val mods = key.modifiers
+                if (!area.isFocusActive ||
+                    key.synthetic ||
+                    key.state !=
+                    ElementState.Pressed ||
+                    mods.alt ||
+                    mods.control ||
+                    mods.shift ||
+                    mods.superKey
+                )
+                    return
+                val next = wheelKey(
+                    key.logicalKey,
+                    selected,
+                    count,
+                    props.value.metrics.options.visibleCount
+                ) ?:
+                    return
+                context.consume()
+                choose(next)
+            }
+
+            else -> Unit
+        }
+    }
+    private fun begin() {
+        if (active) return
+        active = true
+        props.value.batch.start()
+    }
+    private fun later(milliseconds: Long) {
+        snap.schedule(MonotonicTimeSource.now() + Duration.milliseconds(milliseconds))
+    }
+    private fun write(index: Long) {
+        val binding = props.value.column.index
+        val previous = binding.value
+        if (previous != index) binding.value = index
+        selected = binding.value
+        if (previous != selected) changed = true
+    }
+    private fun choose(index: Long): SemanticActionResult {
+        if (!scope.isMounted) return SemanticActionResult.Unavailable
+        if (!enabled) return SemanticActionResult.Rejected
+        if (index < 0L || index >= count) return SemanticActionResult.InvalidArgument
+        if (index == selected && !active) return SemanticActionResult.Completed
+        begin()
+        write(index)
+        center()
+        return if (index == selected)
+            SemanticActionResult.Completed
+        else
+            SemanticActionResult.Rejected
+    }
+    private fun center() {
+        centering = true
+        val target = Point(0.0, selected.toDouble() * cell)
+        if (abs(scroll.offset.y - target.y) > 0.01)
+            scroll.animateTo(target, AnimationSpec.Tween(Duration.milliseconds(120L)))
+        else
+            scroll.scrollTo(target)
+        later(32L)
+    }
+    private fun finish() {
+        if (!active || !scope.isMounted) return
+        val activity = area.scope.activity
+        if (pan.isPanning ||
+            drag.isDragging ||
+            scroll.isAnimating ||
+            activity.hasContact ||
+            activity.hasScrollRoute
+        ) {
+            later(32L)
+            return
+        }
+        if (!centering) write(wheelIndex(count, scroll.offset.y / cell))
+        if (abs(scroll.offset.y - selected.toDouble() * cell) > 0.01) {
+            center()
+            return
+        }
+        stop(false)
+    }
+    private fun stop(cancelled: Boolean) {
+        snap.cancel()
+        if (!active) return
+        val dirty = changed
+        changed = false
+        active = false
+        centering = false
+        props.value.batch.stop(dirty, cancelled)
+    }
+    public override fun update(): UiInvalidation {
+        val input = props.value
+        area.scope.enabled = enabled
+        pan
+            .update(
+                ScrollAxes.Vertical,
+                ScrollChain.Contain,
+                TouchScrollOptions(enabled && input.column.count > 1L, claimAtBoundary = false)
+            )
+        drag.update(mouseOptions(), { _ -> true }, { event -> mouse(event) })
+        press.update(PressOptions(enabled, acceptsEnter = false)) { tapped() }
+        viewport.reduceMotion = input.metrics.theme.tokens.motion.preference ==
+            MotionPreference.Reduced
+        if (!enabled && active) stop(true)
+        // A binding may be replaced or clamped by a linked column, even mid-coast.
+        if ((!enabled && wasEnabled) ||
+            selected !=
+            input.selected ||
+            cell !=
+            input.metrics.height ||
+            count !=
+            input.column.count
+        ) {
+            selected = input.selected
+            cell = input.metrics.height
+            count = input.column.count
+            centering = active
+            scroll.scrollTo(Point(0.0, selected.toDouble() * cell))
+        }
+        wasEnabled = enabled
+        semantics
+            .update(
+                wheelProperties(input.column, selected, enabled, operatingSystem),
+                SemanticActions(
+                    increment = Some { choose(wheelIndex(count, selected.toDouble() + 1.0)) },
+                    decrement = Some { choose(wheelIndex(count, selected.toDouble() - 1.0)) },
+                    setNumber = Some { number ->
+                        if (!number.isFinite() || number != round(number).toDouble())
+                            SemanticActionResult.InvalidArgument
+                        else
+                            choose(number.toLong())
+                    }
+                )
+            )
+        return UiInvalidation.Scene
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > = LayoutResult(
+        LayoutMetrics(constraints.constrain(Size(0.0, props.value.metrics.size))),
+        Unit
+    )
+    public override fun scene(context: SceneContext, measured: Unit) {
+        val input = props.value
+        val size = context.size
+        val bounds = Rect(0.0, 0.0, size.width, size.height)
+        val layout = viewport
+            .layout(size, Size(size.width, size.height + (count - 1L).toDouble() * cell))
+        context.place(area, bounds)
+        context.semantics(semantics, bounds)
+        viewport.present(context, layout)
+        val focused = area.isFocusVisible
+        val fonts = input.metrics.options.fonts ?: scope.defaultFonts
+        context
+            .draw { paint ->
+                text.draw(paint.canvas, input, fonts, size, layout.presentationOffset.y, focused)
+            }
+        if (active && !centering)
+            context
+                .onFrameComplete { frame ->
+                    if (frame.submission ==
+                        FrameSubmission.Accepted &&
+                        active &&
+                        !centering &&
+                        enabled
+                    )
+                        write(wheelIndex(count, scroll.offset.y / cell))
+                }
+    }
+    public override fun onUnmount() {
+        stop(true)
+    }
+}

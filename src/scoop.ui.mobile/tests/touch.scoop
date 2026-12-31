@@ -1,0 +1,195 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.test.*
+import scoop.ui.*
+import scoop.ui.component.*
+
+@Test
+private class SwipeRowTests {
+    private val first = ViewKey.Text("first")
+    private val second = ViewKey.Text("second")
+
+    @Test
+    fun `one row opens by identity and stale removals cannot close its replacement`() {
+        val rows = SwipeableRowState()
+        assertEquals(None, rows.opened)
+        rows.open(first)
+        assertEquals(Some(SwipeEdge.End), rows.edge(first))
+        rows.open(second, SwipeEdge.Start)
+        assertEquals(None, rows.edge(first))
+        rows.close(first)
+        assertEquals(Some(SwipeRowPosition(second, SwipeEdge.Start)), rows.opened)
+        rows.close(second)
+        assertEquals(None, rows.opened)
+        assertFailsWith<IllegalArgumentException> { rows.open(ViewKey.Position) }
+    }
+
+    @Test
+    fun `horizontal edge exclusion follows the window and logical positions mirror`() {
+        assertFalse(touchInsideEdges(19.0, 375.0, 20.0))
+        assertTrue(touchInsideEdges(20.0, 375.0, 20.0))
+        assertTrue(touchInsideEdges(355.0, 375.0, 20.0))
+        assertFalse(touchInsideEdges(356.0, 375.0, 20.0))
+        assertTrue(touchInsideEdges(0.0, 375.0, 0.0))
+        assertEquals(-82.0, touchLogicalOffset(82.0, LayoutDirection.Rtl))
+        assertEquals(82.0, touchLogicalOffset(82.0, LayoutDirection.Ltr))
+    }
+
+    @Test
+    fun `swipe distance velocity and unavailable sides resolve independently`() {
+        assertEquals(None, swipeRowTarget(30.0, 0.0, 80.0, 150.0, 0.5, 0.1))
+        assertEquals(Some(SwipeEdge.Start), swipeRowTarget(40.0, 0.0, 80.0, 150.0, 0.5, 0.1))
+        assertEquals(None, swipeRowTarget(-40.0, 0.0, 80.0, 150.0, 0.5, 0.1))
+        assertEquals(Some(SwipeEdge.End), swipeRowTarget(-34.0, -480.0, 80.0, 150.0, 0.5, 0.1))
+        assertEquals(None, swipeRowTarget(-100.0, 2000.0, 80.0, 150.0, 0.5, 0.1))
+        assertEquals(None, swipeRowTarget(40.0, 1200.0, 0.0, 150.0, 0.5, 0.1))
+    }
+
+    @Test
+    fun `narrow rails preserve a tappable part of the card and the menu stays available`() {
+        assertEquals(0.0, swipeRailExtent(90.0, 1L, 76.0, 6.0))
+        assertEquals(0.0, swipeRailExtent(300.0, 0L, 76.0, 6.0))
+        assertEquals(164.0, swipeRailExtent(300.0, 2L, 76.0, 6.0))
+        assertEquals(156.0, swipeRailExtent(200.0, 4L, 76.0, 6.0))
+    }
+
+    @Test
+    fun `invalid interaction configuration is rejected before mounting`() {
+        val rows = SwipeableRowState()
+        val duplicate = MobileAction(first, "归档") {}
+        assertFailsWith<IllegalArgumentException> {
+            swipeableRow(first, rows, empty()) {
+                start = [duplicate];
+                end = [duplicate]
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            swipeableRow(first, rows, empty()) { dragThreshold = 0.0 }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            swipeableRow(first, rows, empty()) { releaseFraction = Double.NaN }
+        }
+        assertFailsWith<IllegalArgumentException> { MobileAction(first, "   ") {} }
+    }
+}
+
+@Test
+private class SwipeTabsTests {
+    @Test
+    fun `continuous indicator interpolation skips a disabled title and clamps overscroll`() {
+        val pages = [0L, 2L, 3L]
+        val snaps = [0.0, 320.0, 640.0]
+        assertEquals(0.0, swipeTabPosition(pages, snaps, -20.0, 0L))
+        assertEquals(0.5, swipeTabPosition(pages, snaps, 80.0, 0L))
+        assertEquals(2.0, swipeTabPosition(pages, snaps, 320.0, 0L))
+        assertEquals(2.5, swipeTabPosition(pages, snaps, 480.0, 0L))
+        assertEquals(3.0, swipeTabPosition(pages, snaps, 680.0, 0L))
+        assertEquals(2.0, swipeTabPosition(pages, [], 0.0, 2L))
+    }
+
+    @Test
+    fun `controlled pages publish accepted changes once and do not overwrite missing selections`() {
+        val selection = state<String?>(Some("missing"))
+        val calls = state(0L)
+        val tabs = SwipeableTabsBuilder<String>()
+        tabs.item(Choice(ViewKey.Number(1L), "one", "最近"), empty())
+        tabs.item(Choice(ViewKey.Number(2L), "two", "禁用", enabled = false), empty())
+        tabs.item(Choice(ViewKey.Number(3L), "three", "归档"), empty())
+        tabs.onValueChange = { _ -> calls.value += 1L }
+        val input = tabs.snapshot(selection.binding())
+        assertEquals(Some("one"), input.displayed())
+        assertEquals(Some("missing"), selection.value)
+        assertEquals(-1L, input.index(Some("two")))
+        assertEquals(1L, input.index(Some("three")))
+        input.choose(1L)
+        input.choose(1L)
+        input.choose(2L)
+        assertEquals(Some("three"), selection.value)
+        assertEquals(1L, calls.value)
+        val readonly = tabs.snapshot(binding({ Some("one") }, { _ -> Unit }))
+        readonly.choose(1L)
+        assertEquals(Some("one"), readonly.displayed())
+        assertEquals(1L, calls.value)
+    }
+
+    @Test
+    fun `empty and fully disabled pages have no selection`() {
+        val selection = state<Long?>(None)
+        val tabs = SwipeableTabsBuilder<Long>()
+        assertEquals(-1L, tabs.snapshot(selection.binding()).current())
+        tabs.item(Choice(ViewKey.Number(1L), 1L, "关", false), empty())
+        assertEquals(None, tabs.snapshot(selection.binding()).displayed())
+        assertFailsWith<IllegalArgumentException> {
+            swipeableTabs(selection.binding()) { minimumTabWidth = 12.0 }
+        }
+    }
+}
+
+@Test
+private class TouchActionTests {
+    @Test
+    fun `action closure and side effects respect enabled and closeOnPress`() {
+        val log = state("")
+        val close: () -> Unit = { log.value += "x" }
+        val key = ViewKey.Text("new")
+        pressMobileAction(MobileAction(key, "更新", enabled = false) { log.value += "!" }, close)
+        assertEquals("", log.value)
+        pressMobileAction(MobileAction(key, "更新", closeOnPress = false) { log.value += "a" }, close)
+        assertEquals("a", log.value)
+        pressMobileAction(MobileAction(key, "归档") { log.value += "b" }, close)
+        assertEquals("axb", log.value)
+    }
+
+    @Test
+    fun `search uses folded labels and disabled or stale keys cannot change the selection`() {
+        val options = BottomSheetSelectBuilder<Long>()
+        val selected = state<Long?>(Some(1L))
+        val calls = state(0L)
+        options.searchable = true
+        options.onValueChange = { _ -> calls.value += 1L }
+        val choices = [
+            Choice(ViewKey.Number(1L), 1L, "工作"),
+            Choice(ViewKey.Number(2L), 2L, "Straße"),
+            Choice(ViewKey.Number(3L), 3L, "研究", false)
+        ]
+        val picker = SheetSelection("导入", selected.binding(), choices, options)
+        assertEquals(3L, picker.filtered("  ").size)
+        assertEquals(2L, picker.filtered("  STRASSE ")[0L].value)
+        assertEquals(1L, picker.filtered("工")[0L].value)
+        assertEquals(0L, picker.filtered("未分类").size)
+        assertEquals(None, picker.onlyMatch(""))
+        assertEquals(None, picker.onlyMatch("研究"))
+        assertEquals(Some(ViewKey.Number(2L)), picker.onlyMatch("strass"))
+        options.matches = { item, _ -> item.value >= 2L }
+        assertEquals(Some(ViewKey.Number(2L)), picker.onlyMatch("资料"))
+        assertFalse(picker.choose(ViewKey.Number(3L)))
+        assertFalse(picker.choose(ViewKey.Number(0L)))
+        assertEquals(Some(1L), selected.value)
+        assertTrue(picker.choose(ViewKey.Number(2L)))
+        assertTrue(picker.choose(ViewKey.Number(2L)))
+        assertEquals(Some(2L), selected.value)
+        assertEquals(1L, calls.value)
+        val readonly = SheetSelection("导入", binding({ Some(1L) }, { _ -> Unit }), choices, options)
+        assertFalse(readonly.choose(ViewKey.Number(2L)))
+        assertEquals(1L, calls.value)
+    }
+
+    @Test
+    fun `floating controls mirror margins and stay in a constrained host`() {
+        val full = Size(390.0, 640.0)
+        assertEquals(
+            Rect(318.0, 518.0, 56.0, 56.0),
+            fabBounds(full, LayoutDirection.Ltr, false, 56.0, 16.0, 50.0)
+        )
+        assertEquals(
+            Rect(16.0, 518.0, 56.0, 56.0),
+            fabBounds(full, LayoutDirection.Rtl, false, 56.0, 16.0, 50.0)
+        )
+        assertEquals(
+            Rect(0.0, 0.0, 32.0, 32.0),
+            fabBounds(Size(32.0, 32.0), LayoutDirection.Rtl, true, 56.0, 16.0, 50.0)
+        )
+        assertFailsWith<IllegalArgumentException> { fab(empty(), []) { diameter = 36.0 } }
+    }
+}

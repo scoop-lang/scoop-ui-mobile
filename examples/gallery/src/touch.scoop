@@ -1,0 +1,274 @@
+package scoop.examples.mobile
+
+import scoop.graphics.*
+import scoop.icons.lucide.check as checkGlyph
+import scoop.icons.lucide.file as fileGlyph
+import scoop.icons.lucide.folder as folderGlyph
+import scoop.icons.lucide.info as infoGlyph
+import scoop.icons.lucide.upload as uploadGlyph
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.mobile.*
+import scoop.ui.style.*
+
+/** 示例记录只存在于当前页面，不读取设备录音。 */
+public fun touchDemo(): View = component(Unit, { _, mount -> TouchDemo(mount) })
+
+private class Memo(
+    val key: ViewKey,
+    val name: String,
+    val folder: String,
+    val duration: String,
+    val tint: Color,
+    saved: Boolean = false,
+    filed: Boolean = false
+) {
+    val marked = state(saved)
+    val archived = state(filed)
+}
+
+private val indigo = Color(0.33, 0.40, 0.91)
+
+private val teal = Color(0.01, 0.61, 0.51)
+
+private val orange = Color(0.95, 0.48, 0.17)
+
+private fun samples(): Array<Memo> = [
+    Memo(ViewKey.Number(1L), "设计评审", "工作", "12:46", indigo, true),
+    Memo(ViewKey.Number(2L), "海边的风", "灵感", "03:15", teal),
+    Memo(ViewKey.Number(3L), "用户访谈", "研究", "28:03", orange),
+    Memo(ViewKey.Number(4L), "读书笔记", "生活", "04:10", teal, filed = true)
+]
+
+private fun summary(title: String, count: Long, tint: Color): View {
+    val caption = count.toString() + " 条" + title
+    val preview = waveform(
+        [
+            0.21,
+            0.55,
+            0.23,
+            0.68,
+            0.89,
+            0.31,
+            0.52,
+            0.14,
+            0.34,
+            0.66,
+            0.48,
+            0.27,
+            0.17,
+            0.48,
+            0.64,
+            0.93,
+            0.71,
+            0.36,
+            0.18,
+            0.54,
+            0.32,
+            0.42,
+            0.71,
+            0.54,
+            0.38,
+            0.62,
+            0.38,
+            0.85,
+            0.53,
+            0.29,
+            0.11,
+            0.26,
+            0.16,
+            0.31,
+            0.56,
+            0.28
+        ]
+    ) {
+        width = 184.0
+        height = 28.0
+        color = Some(tint)
+        label = "波形示例"
+    }
+    val body = column {
+        spacing = 6.0
+        typography(caption, TypographyRole.Large) { selectable = false }
+        add(preview)
+    }
+    return frame(body) {
+        alignment = Alignment(AxisAlignment.Start, AxisAlignment.Center)
+        height = Some(92.0)
+        logicalPadding = Some(LogicalInsets(18.0, 10.0, 88.0, 10.0))
+        style {
+            background(Some(Paint(tint.withAlpha(0.11))))
+            corners(Corners.all(20.0))
+        }
+    }
+}
+
+private fun memoContent(memo: Memo): View {
+    val glyph = icon(if (memo.marked.value) checkGlyph else fileGlyph) {
+        size = 19.0
+        color = Some(memo.tint)
+    }
+    val leading = frame(glyph) {
+        width = Some(38.0)
+        height = Some(38.0)
+        style {
+            corners(Corners.all(12.0))
+            background(Some(Paint(memo.tint.withAlpha(0.12))))
+        }
+    }
+    val text = column {
+        spacing = 3.0
+        label(memo.name) {
+            style { weight = Some(600) }
+            settings { maxLines = Some(1L) }
+        }
+        typography(memo.folder + "  ·  " + memo.duration, TypographyRole.Muted) {
+            selectable = false
+            settings { maxLines = Some(1L) }
+        }
+    }
+    return row {
+        alignment = CrossAlignment.Center
+        spacing = 12.0
+        item(leading) { shrink = 0.0 }
+        item(text) { grow = 1.0 }
+    }
+}
+
+private class TouchDemo(scope: ComponentScope) : Component(scope) {
+    private val page = state<Long?>(Some(0L))
+    private val entries = state(samples())
+    private val destination = state<String?>(Some("工作"))
+    private val picker = state(false)
+    private val rows = SwipeableRowState()
+    private val detail = state(entries.value[0L])
+    private val detailOpen = state(false)
+    private val undo = state<Memo?>(None)
+    private val folders = ["工作", "灵感", "研究", "生活", "会议纪要", "播客", "课程", "未分类"]
+
+    private fun matches(memo: Memo, selected: Long): Boolean = if (selected == 2L)
+        memo.archived.value
+    else
+        !memo.archived.value && (selected == 0L || memo.marked.value)
+
+    private fun visible(selected: Long): Array<Memo> {
+        val current = ArrayList<Memo>()
+        for (memo in entries.value)
+            if (matches(memo, selected)) current.add(memo)
+        return current.toArray()
+    }
+
+    private fun importSample() {
+        val current = entries.value
+        val index = current.size + 1L
+        val memo = Memo(
+            ViewKey.Number(index), "示例录音 " + index.toString(),
+            destination.value ?: "未分类", "01:24", teal
+        )
+        entries.value = Array<Memo>(index) { i -> if (i == 0L) memo else current[i - 1L] }
+        page.value = Some(0L)
+        rows.close()
+    }
+
+    private fun entry(memo: Memo): View {
+        val owner = this
+        val mark = MobileAction(
+            ViewKey.Text("mark"), if (memo.marked.value) "取消标记" else "标记", Some(checkGlyph)
+        ) { memo.marked.value = !memo.marked.value }
+        val info = MobileAction(ViewKey.Text("info"), "详情", Some(infoGlyph)) {
+            owner.detail.value = memo
+            owner.detailOpen.value = true
+        }
+        val file = MobileAction(
+            ViewKey.Text("file"), if (memo.archived.value) "还原" else "归档",
+            Some(folderGlyph), ButtonVariant.Default
+        ) {
+            memo.archived.value = !memo.archived.value
+            owner.undo.value = Some(memo)
+        }
+        return swipeableRow(memo.key, rows, memoContent(memo)) {
+            start = [mark, info]
+            end = [file]
+            menuLabel = memo.name + "的操作"
+        }
+    }
+
+    public override fun render(): View {
+        val owner = this
+        val active = visible(page.value ?: 0L)
+        val tabs = swipeableTabs(page.binding()) {
+            semantics = ComponentSemantics(name = Some("录音分类"))
+            item(
+                Choice(ViewKey.Text("recent"), 0L, "最近"),
+                summary("录音", owner.visible(0L).size, indigo)
+            )
+            item(
+                Choice(ViewKey.Text("marked"), 1L, "已标记"),
+                summary("已标记录音", owner.visible(1L).size, orange)
+            )
+            item(
+                Choice(ViewKey.Text("archived"), 2L, "已归档"),
+                summary("已归档录音", owner.visible(2L).size, teal)
+            )
+            onValueChange = { _ -> owner.rows.close() }
+        }
+        val floating = fab(
+            tabs,
+            [
+                MobileAction(ViewKey.Text("import"), "导入一条示例", Some(uploadGlyph)) {
+                    owner.importSample()
+                },
+                MobileAction(ViewKey.Text("folder"), "选择导入位置", Some(folderGlyph)) {
+                    owner.picker.value = true
+                }
+            ]
+        ) { label = "添加录音" }
+        val destinationField = bottomSheetSelect(
+            "选择导入位置", destination.binding(),
+            Array<Choice<String>>(folders.size) { index ->
+                val folder = owner.folders[index]
+                Choice(ViewKey.Text(folder), folder, folder)
+            }
+        ) {
+            open = Some(owner.picker.binding())
+            searchable = true
+            searchPlaceholder = "查找文件夹"
+        }
+        val detailsView = bottomSheet(detailOpen.binding(), memoContent(detail.value)) {
+            title("录音详情")
+            description("本地示例")
+            snapPoints = [DrawerSnapPoint.Length(240.0), DrawerSnapPoint.Fraction(0.72)]
+        }
+        return column {
+            spacing = 16.0
+            alignment = CrossAlignment.Stretch
+            add(floating)
+            typography("横滑切换分类，左右滑动录音可查看更多操作。", TypographyRole.Muted) { selectable = false }
+            column {
+                alignment = CrossAlignment.Stretch
+                spacing = 8.0
+                for (memo in active)
+                    add(owner.entry(memo))
+                if (active.size == 0L) typography("此分类暂无录音", TypographyRole.Muted)
+            }
+            when (owner.undo.value) {
+                case Some(val memo) ->
+                    button(
+                        "撤销对「" + memo.name + "」的操作",
+                        {
+                            memo.archived.value = !memo.archived.value
+                            owner.undo.value = None
+                        }
+                    ) { variant = ButtonVariant.Secondary }
+                case None -> {}
+            }
+            column {
+                spacing = 8.0
+                alignment = CrossAlignment.Stretch
+                typography("导入位置", TypographyRole.Small) { selectable = false }
+                add(destinationField)
+            }
+            add(detailsView)
+        }
+    }
+}

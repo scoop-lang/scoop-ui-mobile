@@ -1,0 +1,246 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+
+/** Each row aligns its own children. Baseline uses the bottom for a non-text child. */
+public enum FlowAlignment {
+    Top, Center, Bottom, Baseline
+}
+
+public enum FlowJustification {
+    Start, Center, End, SpaceBetween
+}
+
+public class FlowLayoutBuilder internal constructor() {
+    public var spacing: Double = 8.0
+    public var lineSpacing: Double = 8.0
+    public var padding: LogicalInsets = LogicalInsets()
+    public var alignment: FlowAlignment = FlowAlignment.Center
+    public var justify: FlowJustification = FlowJustification.Start
+    public var distributeLastLine: Boolean = false
+    public var fillWidth: Boolean = true
+    public var key: ViewKey = ViewKey.Position
+    private val children = ArrayList<View>()
+    private val breaks = ArrayList<Boolean>()
+    /** Force a fresh line before a section without inserting a spacer view. */
+    public fun item(view: View, breakBefore: Boolean = false) {
+        children.add(view)
+        breaks.add(breakBefore)
+    }
+    internal fun build(): View {
+        val input = FlowOptions(
+            extent(spacing), extent(lineSpacing), padding, alignment, justify,
+            distributeLastLine, fillWidth, breaks.toArray()
+        )
+        return element(input, { props, scope -> FlowInk(props, scope) }, children.toArray(), key)
+    }
+}
+
+/** Asks each child for its preferred bounded size and packs logical rows in source order. */
+public fun flowLayout(configure: FlowLayoutBuilder.() -> Unit): View {
+    val builder = FlowLayoutBuilder()
+    builder.configure()
+    return builder.build()
+}
+
+internal class FlowOptions(
+    val spacing: Double,
+    val lineSpacing: Double,
+    val padding: LogicalInsets,
+    val alignment: FlowAlignment,
+    val justify: FlowJustification,
+    val last: Boolean,
+    val fill: Boolean,
+    val breaks: Array<Boolean>
+)
+
+private class FlowLine(
+    val first: Long,
+    val end: Long,
+    val width: Double,
+    val height: Double,
+    val above: Double
+)
+
+internal class FlowPlan(val size: Size, val positions: Array<Point>, val baseline: Double?)
+
+/** Both line breaking and placement use the actual measured widths, even with an unbounded parent. */
+internal fun planFlow(
+    options: FlowOptions,
+    items: Array<LayoutMetrics>,
+    limits: Constraints,
+    direction: LayoutDirection
+): FlowPlan {
+    val padding = options.padding.resolve(direction)
+    val total = padding.totals()
+    val maximum = limits.maxWidth
+    val rows = ArrayList<FlowLine>()
+    val baseline = options.alignment == FlowAlignment.Baseline
+    var first = 0L
+    var width = 0.0
+    var height = 0.0
+    while (first < items.size) {
+        var end = first
+        var run = 0.0
+        var above = 0.0
+        var below = 0.0
+        while (end < items.size) {
+            val item = items[end]
+            val next = run + (if (end == first) 0.0 else options.spacing) + item.size.width
+            if (end >
+                first &&
+                (
+                    options.breaks[end] ||
+                        when (maximum) {
+                            case Some(val max) -> next + total.width > max
+                            case None -> false
+                        }
+                )
+            )
+                break
+            run = next
+            val ascent = if (baseline)
+                item.alphabeticBaseline ?: item.size.height
+            else
+                item.size.height
+            above = bigger(above, ascent)
+            below = bigger(below, item.size.height - ascent)
+            end += 1L
+        }
+        val lineHeight = above + below
+        if (first > 0L) height += options.lineSpacing
+        rows.add(FlowLine(first, end, run, lineHeight, above))
+        height += lineHeight
+        width = bigger(width, run)
+        first = end
+    }
+    val natural = width + total.width
+    val size = limits
+        .constrain(Size(if (options.fill) maximum ?: natural else natural, height + total.height))
+    val origins = MutableArray<Point>(items.size) { _ -> Point(0.0, 0.0) }
+    var y = padding.top
+    for (row in rows) {
+        val extra = bigger(0.0, size.width - total.width - row.width)
+        var x = when (options.justify) {
+            case Center -> extra / 2.0
+            case End -> extra
+            else -> 0.0
+        }
+        val distribute = options.justify ==
+            FlowJustification.SpaceBetween &&
+            (options.last || row.end < items.size)
+        val extraGap = if (distribute && row.end - row.first > 1L)
+            extra / (row.end - row.first - 1L).toDouble()
+        else
+            0.0
+        for (i in row.first..<row.end) {
+            val item = items[i]
+            val dy = when (options.alignment) {
+                case Top -> 0.0
+                case Center -> (row.height - item.size.height) / 2.0
+                case Bottom -> row.height - item.size.height
+                case Baseline -> row.above - (item.alphabeticBaseline ?: item.size.height)
+            }
+            val start = if (direction == LayoutDirection.Rtl)
+                size.width - padding.right - x - item.size.width
+            else
+                padding.left + x
+            origins[i] = Point(start, y + dy)
+            x += item.size.width + options.spacing + extraGap
+        }
+        y += row.height + options.lineSpacing
+    }
+    val line = if (baseline && rows.size > 0L) Some(padding.top + rows[0L].above) else None
+    return FlowPlan(size, Array<Point>(items.size) { i -> origins[i] }, line)
+}
+
+private class FlowInk(private val props: Props<FlowOptions>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val p = props.value
+        val direction = context.layoutDirection
+        val total = p.padding.resolve(direction).totals()
+        val child = Constraints(
+            maxWidth = when (constraints.maxWidth) {
+                case None -> None
+                case Some(val width) -> Some(bigger(0.0, width - total.width))
+            }
+        )
+        // A text or action view may expand to a finite proposal. Measure its ideal width
+        // first, then reflow only the children that cannot fit on an empty line.
+        val items = Array<LayoutMetrics>(context.childCount) { i ->
+            val ideal = context.measureChild(i, Constraints())
+            when (child.maxWidth) {
+                case Some(val max) ->
+                    if (ideal.size.width > max) context.measureChild(i, child) else ideal
+                case None -> ideal
+            }
+        }
+        val result = planFlow(p, items, constraints, direction)
+        for (i in 0L..<items.size)
+            context.placeChild(i, result.positions[i])
+        return LayoutResult(LayoutMetrics(result.size, alphabeticBaseline = result.baseline), Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        context.clipRect(Rect(0.0, 0.0, context.size.width, context.size.height))
+        context.children()
+    }
+}
+
+private class Tiles(val minimum: Double, val max: Int, val gap: Double)
+
+private class GridInk(private val props: Props<Tiles>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val p = props.value
+        val width = constraints.maxWidth ?: bigger(constraints.minWidth, p.minimum)
+        val count = gridColumns(width, p.minimum, p.max, p.gap).toLong()
+        val tile = bigger(0.0, width - (count - 1L).toDouble() * p.gap) / count.toDouble()
+        var y = 0.0
+        var height = 0.0
+        for (i in 0L..<context.childCount) {
+            val col = i % count
+            if (col == 0L && i > 0L) {
+                y += height + p.gap;
+                height = 0.0
+            }
+            val item = context.measureChild(i, Constraints(minWidth = tile, maxWidth = Some(tile)))
+            val start = col.toDouble() * (tile + p.gap)
+            val x = if (context.layoutDirection == LayoutDirection.Rtl)
+                width - start - tile
+            else
+                start
+            context.placeChild(i, Point(x, y))
+            height = bigger(height, item.size.height)
+        }
+        return LayoutResult(LayoutMetrics(constraints.constrain(Size(width, y + height))), Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        context.clipRect(Rect(0.0, 0.0, context.size.width, context.size.height))
+        context.children()
+    }
+}
+
+/** Equal-width columns based on the parent proposal, even when nested in a narrower split pane. */
+public fun adaptiveGrid(
+    items: Array<View>,
+    minimum: Double = 160.0,
+    maximumColumns: Int = 6,
+    spacing: Double = 12.0,
+    key: ViewKey = ViewKey.Position
+): View {
+    gridColumns(0.0, minimum, maximumColumns, spacing)
+    return element(
+        Tiles(minimum, maximumColumns, spacing),
+        { props, scope -> GridInk(props, scope) },
+        items,
+        key
+    )
+}

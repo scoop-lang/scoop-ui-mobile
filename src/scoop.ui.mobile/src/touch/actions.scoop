@@ -1,0 +1,194 @@
+package scoop.ui.mobile
+
+import scoop.collections.HashSet
+import scoop.collections.HashMap
+import scoop.graphics.*
+import scoop.graphics.text.TextAlignment
+import scoop.graphics.svg.SvgAsset
+import scoop.text.trim
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+
+/** 用于侧滑行、底部菜单和浮动操作组。key 在同一操作组内唯一，label 同时作为读屏名称。 */
+public class MobileAction public constructor(
+    public val key: ViewKey,
+    public val label: String,
+    public val icon: SvgAsset? = None,
+    public val variant: ButtonVariant = ButtonVariant.Secondary,
+    public val enabled: Boolean = true,
+    public val closeOnPress: Boolean = true,
+    public val onPress: () -> Unit !{Throw<Throwable>}
+) {
+    init {
+        checkTouchKey(key)
+        if (label.trim().byteLength == 0L)
+            throw IllegalArgumentException(Some("mobile action needs an accessible label"))
+    }
+}
+
+internal fun checkTouchKey(key: ViewKey) {
+    if (key == ViewKey.Position)
+        throw IllegalArgumentException(Some("an explicit stable key is required"))
+}
+
+internal fun checkTouchLength(length: Double, name: String, minimum: Double = 0.0) {
+    if (!length.isFinite() || length < minimum)
+        throw IllegalArgumentException(Some("invalid " + name))
+}
+
+internal fun checkMobileActions(actions: Array<MobileAction>) {
+    val keys = HashSet<ViewKey>()
+    for (action in actions)
+        if (!keys.add(action.key))
+            throw IllegalArgumentException(Some("duplicate mobile action key"))
+}
+
+internal fun pressMobileAction(action: MobileAction, close: () -> Unit !{Throw<Throwable>}) {
+    if (!action.enabled) return
+    if (action.closeOnPress) close()
+    action.onPress()
+}
+
+internal enum TouchActionLayout {
+    Rail, Menu, Floating
+}
+
+internal fun mobileActionButton(
+    action: MobileAction,
+    layout: TouchActionLayout,
+    target: FocusHandle? = None,
+    close: () -> Unit !{Throw<Throwable>}
+): View {
+    val rail = layout == TouchActionLayout.Rail
+    val menu = layout == TouchActionLayout.Menu
+    return button(
+        { appearance ->
+            val body = label(action.label) {
+                style {
+                    color = Some(appearance.text.color)
+                    weight = Some(500)
+                    fontSize = Some(appearance.text.fontSize * if (rail) 0.9 else 1.0)
+                }
+                if (rail)
+                    settings {
+                        maxLines = Some(1L);
+                        alignment = TextAlignment.Center
+                    }
+            }
+            val iconView = when (action.icon) {
+                case Some(val glyph) -> Some(appearance.icon(glyph) { size = 18.0 })
+                case None -> None
+            }
+            if (rail)
+                column {
+                    alignment = CrossAlignment.Center
+                    spacing = 3.0
+                    when (iconView) {
+                        case Some(val view) -> add(view)
+                        case None -> {}
+                    }
+                    add(body)
+                }
+            else
+                row {
+                    alignment = CrossAlignment.Center
+                    spacing = 10.0
+                    when (iconView) {
+                        case Some(val view) -> item(view) { shrink = 0.0 }
+                        case None -> {}
+                    }
+                    item(body) { grow = if (menu) 1.0 else 0.0 }
+                }
+        },
+        { pressMobileAction(action, close) }
+    ) {
+        key = action.key
+        variant = if (menu && action.variant == ButtonVariant.Secondary)
+            ButtonVariant.Ghost
+        else
+            action.variant
+        enabled = action.enabled
+        focus = FocusOptions(handle = target)
+        semantics = ComponentSemantics(name = Some(action.label))
+        style {
+            surface {
+                minimumSize = Some(Size(44.0, 48.0))
+                padding = Some(if (rail) Insets.all(4.0) else Insets(16.0, 10.0, 16.0, 10.0))
+                style {
+                    corners(Corners.all(if (layout == TouchActionLayout.Floating) 24.0 else 14.0))
+                    if (menu || rail) boxShadows([])
+                }
+            }
+        }
+    }
+}
+
+internal fun touchTheme(scope: ComponentScope): Theme {
+    val source = askOrNone<Context<ThemeSource>>() ?:
+        throw MissingContextException(Some("ThemeSource is not bound"))
+    return source.read(scope)
+}
+
+/** 过滤、重排和重新渲染时保留仍然存在的按钮焦点，键盘可用上下键在操作间移动。 */
+internal class TouchFocusList {
+    private var previous = HashMap<ViewKey, FocusHandle>()
+    fun actions(
+        values: Array<MobileAction>,
+        layout: TouchActionLayout,
+        close: () -> Unit !{Throw<Throwable>}
+    ): View = view(
+        Array<ViewKey>(values.size) { index -> values[index].key },
+        if (layout == TouchActionLayout.Floating) 8.0 else 4.0
+    ) { index, target -> mobileActionButton(values[index], layout, Some(target), close) }
+    fun view(
+        keys: Array<ViewKey>,
+        gap: Double,
+        preferred: ViewKey? = None,
+        build: (Long, FocusHandle) -> View !{Throw<Throwable>}
+    ): View {
+        val next = HashMap<ViewKey, FocusHandle>()
+        val items = Array<NavigationItem>(keys.size) { index ->
+            val key = keys[index]
+            val target = previous[key] ?: FocusHandle()
+            next.put(key, target)
+            NavigationItem(target)
+        }
+        previous = next
+        val options = NavigationOptions(
+            items,
+            preferredTab = when (preferred) {
+                case Some(val key) -> next[key];
+                case None -> None
+            }
+        )
+        val content = column {
+            alignment = CrossAlignment.Stretch
+            spacing = gap
+            for (index in 0L..<keys.size)
+                add(build(index, items[index].handle))
+        }
+        return element(options, { props, scope -> TouchListNavigation(props, scope) }, [content])
+    }
+}
+
+private class TouchListNavigation(
+    private val props: Props<NavigationOptions>,
+    scope: ComponentScope
+) : Element<Unit>(scope) {
+    private val navigation = scope.keyNavigation(props.value)
+    public override fun update(): UiInvalidation {
+        navigation.options = props.value
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        context.children()
+    }
+}

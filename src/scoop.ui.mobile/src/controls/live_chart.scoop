@@ -1,0 +1,532 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.graphics.text.TextAlignment
+import scoop.math.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.window.*
+import scoop.window.accessibility.*
+
+/** 历史浏览按钮、空图和读数状态的文案。 */
+public struct LiveChartLabels(
+    val previous: String = "较早",
+    val next: String = "较晚",
+    val resume: String = "回到实时",
+    val live: String = "实时",
+    val empty: String = "暂无数据"
+)
+
+private class ChartInput(
+    val title: String,
+    val state: LiveChartState,
+    val height: Double,
+    val color: Color?,
+    val domain: ChartDomain,
+    val labels: LiveChartLabels,
+    val formatValue: (Double) -> String !{Throw<Throwable>},
+    val formatTime: (Long) -> String !{Throw<Throwable>}
+)
+
+internal struct LiveDomain(val low: Double, val high: Double) {
+    fun fraction(value: Double): Double {
+        if (high == low) return 0.5
+        if (value <= low) return 0.0
+        if (value >= high) return 1.0
+        val span = high - low
+        return if (span.isFinite())
+            (value - low) / span
+        else
+            (value * 0.5 - low * 0.5) / (high * 0.5 - low * 0.5)
+    }
+}
+
+private fun chartRange(domain: ChartDomain, samples: Array<LiveSample>): LiveDomain {
+    when (domain) {
+        case Fixed(val low, val high) -> return LiveDomain(low, high)
+        case Auto -> {}
+    }
+    if (samples.size == 0L) return LiveDomain(0.0, 1.0)
+    var low = samples[0L].value
+    var high = low
+    for (sample in samples) {
+        low = min(low, sample.value)
+        high = max(high, sample.value)
+    }
+    return LiveDomain(low, high)
+}
+
+private class PlotInput(
+    val chart: ChartInput,
+    val view: LiveWindow,
+    val domain: LiveDomain,
+    val reading: String,
+    val palette: ThemePalette
+)
+
+private class LiveChart(private val props: Props<ChartInput>, scope: ComponentScope) :
+    Component(scope) {
+    private val themes = controlsThemeSource()
+    private fun browse(
+        text: String,
+        available: Boolean,
+        action: () -> Unit !{Throw<Throwable>}
+    ): View = button(text, action) {
+        enabled = available
+        variant = ButtonVariant.Secondary
+        style {
+            surface {
+                minimumSize = Some(Size(0.0, 48.0))
+                padding = Some(Insets(4.0, 6.0, 4.0, 6.0))
+            }
+        }
+    }
+
+    public override fun render(): View {
+        val input = props.value
+        val palette = themes.read(scope).tokens.palette
+        val data = input.state
+        val labels = input.labels
+        val view = data.window()
+        val count = view.samples.size
+        val reading = if (count == 0L)
+            labels.empty
+        else {
+            val sample = view.selected ?: view.samples[count - 1L]
+            input.formatTime(sample.timeMillis) + "  ·  " + input.formatValue(sample.value)
+        }
+        val plot = PlotInput(input, view, chartRange(input.domain, view.samples), reading, palette)
+        val hidden = ComponentSemantics(hidden = true)
+        val earlier = browse(labels.previous, data.canPanBack) {
+            val current = props.value.state
+            current.panBy(-max(1L, current.windowMillis / 2L))
+        }
+        val later = browse(labels.next, !data.following) {
+            val current = props.value.state
+            current.panBy(max(1L, current.windowMillis / 2L))
+        }
+        val follow = browse(if (data.following) labels.live else labels.resume, !data.following) {
+            props.value.state.resume()
+        }
+        val start = label(input.formatTime(view.startMillis)) {
+            semantics = hidden
+            settings { alignment = TextAlignment.Left }
+            style { color = Some(palette.muted.foreground) }
+        }
+        val end = label(input.formatTime(view.endMillis)) {
+            semantics = hidden
+            settings { alignment = TextAlignment.Right }
+            style { color = Some(palette.muted.foreground) }
+        }
+        val grip = frame(empty()) {
+            width = Some(30.0)
+            height = Some(4.0)
+            style {
+                background(Some(Paint(palette.border)))
+                corners(Corners.all(2.0))
+            }
+        }
+        val axis = row {
+            alignment = CrossAlignment.Center
+            spacing = 8.0
+            item(start) {
+                grow = 1.0;
+                basis = FlexBasis.Fixed(0.0)
+            }
+            add(grip)
+            item(end) {
+                grow = 1.0;
+                basis = FlexBasis.Fixed(0.0)
+            }
+        }
+        return column {
+            spacing = 8.0
+            alignment = CrossAlignment.Stretch
+            row {
+                spacing = 8.0
+                alignment = CrossAlignment.Center
+                item(
+                    scoop
+                        .ui
+                        .component
+                        .label(input.title) {
+                            semantics = hidden
+                            style { weight = Some(600) }
+                        }
+                ) { grow = 1.0 }
+                label(reading) { semantics = hidden }
+            }
+            add(element(plot, { current, mount -> LivePlot(current, mount) }))
+            add(
+                element(
+                    plot, { current, mount -> LiveTimeAxis(current, mount) },
+                    [scoop.ui.direction(axis, LayoutDirection.Ltr)]
+                )
+            )
+            row {
+                spacing = 8.0
+                alignment = CrossAlignment.Stretch
+                for (itemView in [earlier, follow, later])
+                    item(itemView) {
+                        grow = 1.0
+                        basis = FlexBasis.Fixed(0.0)
+                    }
+            }
+        }
+    }
+}
+
+// 读数与时间轴分别响应横拖，竖滑留给页面滚动。
+private class AxisDrag(
+    val state: LiveChartState,
+    val width: Double,
+    val original: LivePosition,
+    val end: Long
+) {
+    fun move(dx: Double) {
+        val shift = min(1.0, max(-1.0, -dx / width))
+        state.panFrom(end, (state.windowMillis.toDouble() * shift).toLong())
+    }
+}
+
+private class LiveTimeAxis(private val props: Props<PlotInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val area = scope.createArea()
+    private var width = 0.0
+    private var active: AxisDrag? = None
+    private val drag = scope
+        .drag(
+            area, DragOptions(DragAxis.Horizontal, threshold = 8.0),
+            { _ -> width > 0.0 && props.value.chart.state.size > 0L }
+        ) { event ->
+            when (event) {
+                case Started(val sample) -> {
+                    val state = props.value.chart.state
+                    val step = AxisDrag(state, width, state.position(), props.value.view.endMillis)
+                    active = Some(step)
+                    step.move(sample.displacement)
+                }
+
+                case Moved(val sample) -> active?.move(sample.displacement)
+
+                case Ended(val sample) -> {
+                    active?.move(sample.displacement)
+                    active = None
+                }
+
+                case Cancelled(_, _) -> {
+                    val prior = active
+                    active = None
+                    when (prior) {
+                        case Some(val original) ->
+                            if (scope.isMounted) original.state.restore(original.original)
+                        case None -> {}
+                    }
+                }
+            }
+        }
+    public override fun update(): UiInvalidation {
+        val state = props.value.chart.state
+        when (active) {
+            case Some(val action) -> if (action.state !== state) drag.cancel()
+            case None -> {}
+        }
+        area.scope.enabled = state.size > 0L
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val minHeight = constraints.constrain(Size(0.0, 44.0)).height
+        val child = context.measureChild(0L, constraints.{minHeight: minHeight})
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        val size = context.size
+        context.place(area, Rect(0.0, 0.0, size.width, size.height))
+        context
+            .onFrameComplete { frame ->
+                if (frame.submission == FrameSubmission.Accepted) {
+                    if (width != size.width) drag.cancel()
+                    width = size.width
+                }
+            }
+        context.children()
+    }
+}
+
+private class PlotFrame(val input: PlotInput, val size: Size) {
+    val inset = min(8.0, min(size.width, size.height) * 0.5)
+    val width = size.width - 2.0 * inset
+    val height = size.height - 2.0 * inset
+    fun point(sample: LiveSample): Point {
+        val time = (sample.timeMillis - input.view.startMillis).toDouble() /
+            input.chart.state.windowMillis.toDouble()
+        return Point(
+            inset + time * width,
+            inset + height * (1.0 - input.domain.fraction(sample.value))
+        )
+    }
+
+    fun draw(canvas: Canvas, focused: Boolean) {
+        val palette = input.palette
+        val color = input.chart.color ?: palette.chart.one
+        val grid = Paint(palette.border, PaintingStyle.Stroke, 1.0)
+        for (i in 0..4) {
+            val y = inset + height * i.toDouble() / 4.0
+            canvas.drawLine(Point(inset, y), Point(size.width - inset, y), grid)
+        }
+        if (focused)
+            canvas
+                .drawRoundRect(
+                    Rect(0.0, 0.0, size.width, size.height), 6.0, 6.0,
+                    Paint(palette.ring, PaintingStyle.Stroke, 2.0)
+                )
+        val samples = input.view.samples
+        if (samples.size == 0L || width <= 0.0 || height <= 0.0) return
+        val first = point(samples[0L])
+        val last = point(samples[samples.size - 1L])
+        if (samples.size > 1L)
+            PathBuilder()
+                .use { builder ->
+                    builder.moveTo(first)
+                    for (i in 1L..<samples.size)
+                        builder.lineTo(point(samples[i]))
+                    builder
+                        .build()
+                        .use { line ->
+                            canvas
+                                .drawPath(
+                                    line,
+                                    Paint(
+                                        color,
+                                        PaintingStyle.Stroke,
+                                        2.5,
+                                        StrokeCap.Round,
+                                        StrokeJoin.Round
+                                    )
+                                )
+                        }
+                    builder.lineTo(Point(last.x, size.height - inset))
+                    builder.lineTo(Point(first.x, size.height - inset))
+                    builder.closeContour()
+                    builder
+                        .build()
+                        .use { fill -> canvas.drawPath(fill, Paint(color.withAlpha(0.10))) }
+                }
+        canvas.drawCircle(last, 4.0, Paint(color))
+        when (input.view.selected) {
+            case Some(val selected) -> {
+                val marker = point(selected)
+                val guide = Paint(palette.muted.foreground, PaintingStyle.Stroke, 1.0)
+                canvas.drawLine(Point(marker.x, inset), Point(marker.x, inset + height), guide)
+                canvas.drawLine(Point(inset, marker.y), Point(inset + width, marker.y), guide)
+                canvas.drawCircle(marker, 7.0, Paint(palette.background.background))
+                canvas.drawCircle(marker, 5.0, Paint(color))
+            }
+
+            case None -> {}
+        }
+    }
+}
+
+private class LivePlot(private val props: Props<PlotInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private var accepted: PlotFrame? = None
+    private var tap: Point? = None
+    private var source = props.value.chart.state
+    private var prior: LivePosition? = None
+    private val area = scope
+        .createArea(focusable = true) { context, event ->
+            when (event) {
+                case Contact(InputContactEvent.Began(_)) -> tap = context.localPosition
+                case Pointer(
+                    InputPointerEvent.Button(_, MouseButton.Left, ElementState.Pressed, _)
+                ) -> tap = context.localPosition
+                case Keyboard(_) -> tap = None
+                else -> {}
+            }
+        }
+    private val focus = scope.focusTarget(area)
+    private val semantics = scope.semantics(SemanticRole.Slider)
+    private val drag = scope
+        .drag(area, DragOptions(DragAxis.Horizontal, threshold = 8.0)) { event ->
+            tap = None
+            when (event) {
+                case Started(val sample) -> {
+                    prior = Some(props.value.chart.state.position())
+                    inspect(sample.position)
+                }
+
+                case Moved(val sample) -> inspect(sample.position)
+
+                case Ended(val sample) -> {
+                    inspect(sample.position)
+                    prior = None
+                }
+
+                case Cancelled(_, _) -> {
+                    if (scope.isMounted && prior != None) source.restore(prior!!)
+                    prior = None
+                }
+            }
+        }
+    private val press = scope
+        .press(area) {
+            when (tap) {
+                case Some(val point) -> inspect(point)
+                case None -> if (!drag.isDragging) props.value.chart.state.resume()
+            }
+        }
+
+    init {
+        semantics.bindFocus(Some(focus))
+        scope
+            .resource {
+                area
+                    .scope
+                    .addDefaultAction { context, event ->
+                        when (event) {
+                            case Keyboard(val key) -> keyboard(context, key)
+                            else -> {}
+                        }
+                    }
+            }
+    }
+    private fun inspect(point: Point) {
+        val frame = accepted ?: return
+        val data = props.value.chart.state
+        if (frame.input.chart.state !== data || frame.width <= 0.0) return
+        focus.handle.requestFocus(FocusOrigin.Pointer)
+        data.inspect(frame.input.view, (point.x - frame.inset) / frame.width)
+    }
+    private fun keyboard(context: RoutedEventContext, key: KeyEvent) {
+        if (key.synthetic ||
+            key.state !=
+            ElementState.Pressed ||
+            context.defaultPrevented ||
+            key.modifiers.control ||
+            key.modifiers.alt ||
+            key.modifiers.superKey
+        )
+            return
+        val state = props.value.chart.state
+        when (key.logicalKey) {
+            case Named(NamedKey.ArrowLeft) -> state.select(state.selectedIndex() - 1L)
+            case Named(NamedKey.ArrowRight) -> state.select(state.selectedIndex() + 1L)
+            case Named(NamedKey.PageUp) -> state.panBy(-state.windowMillis)
+            case Named(NamedKey.PageDown) -> state.panBy(state.windowMillis)
+            case Named(NamedKey.Home) -> state.select(0L)
+            case Named(NamedKey.End) -> state.resume()
+
+            case Named(NamedKey.Escape) -> {
+                drag.cancel();
+                state.resume()
+            }
+
+            else -> return
+        }
+        context.consume()
+    }
+    private fun select(index: Long): SemanticActionResult = if (props
+        .value
+        .chart
+        .state
+        .select(index)
+    )
+        SemanticActionResult.Completed
+    else
+        SemanticActionResult.Rejected
+    public override fun update(): UiInvalidation {
+        val input = props.value
+        val state = input.chart.state
+        val available = state.size > 0L
+        if (source !== state || !available) {
+            drag.cancel()
+            tap = None
+            accepted = None
+            source = state
+        }
+        area.scope.enabled = available
+        semantics
+            .update(
+                SemanticProperties(
+                    name = Some(input.chart.title), description = Some(input.reading), enabled =
+                        available,
+                    range = Some(
+                        SemanticValueRange(
+                            0.0, max(0L, state.size - 1L).toDouble(),
+                            state.selectedIndex().toDouble(), 1.0
+                        )
+                    ),
+                    orientation = Some(SemanticOrientation.Horizontal)
+                ),
+                SemanticActions(
+                    increment = Some { select(props.value.chart.state.selectedIndex() + 1L) },
+                    decrement = Some { select(props.value.chart.state.selectedIndex() - 1L) },
+                    setNumber = Some { index ->
+                        if (index.isFinite() && floor(index) == index)
+                            select(index.toLong())
+                        else
+                            SemanticActionResult.InvalidArgument
+                    }
+                )
+            )
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > = LayoutResult(
+        LayoutMetrics(
+            constraints
+                .constrain(
+                    Size(constraints.maxWidth ?: 280.0, props.value.chart.height)
+                )
+        ),
+        Unit
+    )
+    public override fun scene(context: SceneContext, layout: Unit) {
+        val frame = PlotFrame(props.value, context.size)
+        val bounds = Rect(0.0, 0.0, frame.size.width, frame.size.height)
+        context.place(area, bounds)
+        context.semantics(semantics, bounds)
+        context
+            .onFrameComplete { completion ->
+                if (completion.submission == FrameSubmission.Accepted) {
+                    if (drag.isDragging && accepted?.size != Some(frame.size)) drag.cancel()
+                    accepted = Some(frame)
+                }
+            }
+        val focused = press.interaction.focusVisible
+        context.draw { p -> frame.draw(p.canvas, focused) }
+    }
+}
+
+/** 实时单序列折线图。按时间横轴读数，左右键逐点查看，End 或 Escape 回到实时。 */
+public fun liveChart(
+    title: String,
+    state: LiveChartState,
+    height: Double = 156.0,
+    color: Color? = None,
+    domain: ChartDomain = ChartDomain.Auto,
+    labels: LiveChartLabels = LiveChartLabels(),
+    formatValue: (Double) -> String !{Throw<Throwable>} = { value -> value.toString() },
+    formatTime: (Long) -> String !{Throw<Throwable>} = { time -> f"${time} ms" },
+    key: ViewKey = ViewKey.Position
+): View {
+    if (!height.isFinite() || height <= 0.0)
+        throw IllegalArgumentException(Some("chart height must be finite and positive"))
+    when (domain) {
+        case Fixed(val low, val high) ->
+            if (!low.isFinite() || !high.isFinite() || low >= high)
+                throw IllegalArgumentException(Some("chart domain must be finite and increasing"))
+        case Auto -> {}
+    }
+    return component(
+        ChartInput(title, state, height, color, domain, labels, formatValue, formatTime),
+        { props, scope -> LiveChart(props, scope) }, key
+    )
+}

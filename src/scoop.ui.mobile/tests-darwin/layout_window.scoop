@@ -1,0 +1,230 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.test.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.ui.style.shadcn.shadcnTheme
+import scoop.window.*
+
+/** Run in a graphical session. Each step updates the same mounted tree. */
+@Test
+private class MobileLayoutWindowTest {
+    @Test(useProcess = true)
+    fun `split navigation bounds the scroll viewport between fixed bars across resizes`() {
+        val finished = state(false)
+        handle(Context(ThemeSource(shadcnTheme()))) {
+            UiHost { host, active, event ->
+                when (event) {
+                    case Resumed -> {
+                        active
+                            .setControlFlow(
+                                ControlFlow
+                                    .WaitUntil(MonotonicTimeSource.now() + Duration.seconds(30L))
+                            )
+                        val window = active
+                            .createWindow(
+                                windowAttributes {
+                                    this.title = "Scoop mobile layout test"
+                                    this.size = LogicalSize(1220.0, 680.0)
+                                }
+                            )
+                        window.setWindowLevel(WindowLevel.AlwaysOnTop)
+                        host
+                            .attach(
+                                window,
+                                { mount ->
+                                    LayoutSequence(
+                                        {
+                                            finished.value = true
+                                            window.requestDestroy()
+                                        },
+                                        mount
+                                    )
+                                }
+                            )
+                        window.requestFocus()
+                        window.requestRedraw()
+                    }
+
+                    case Window(_, WindowEvent.Destroyed) -> active.requestExit()
+                    case NewEvents(StartCause.Deadline) -> active.requestExit()
+                    else -> {}
+                }
+            }
+                .use { host -> Application().run(host) }
+        }
+        assertTrue(finished.value, Some("layout did not submit all frames"))
+    }
+}
+
+// Read window coordinates from the committed input scene, including hidden panes.
+private class BoundsProbe {
+    var area: InputArea? = None
+    val bounds: Rect? get() = area?.windowBounds ?: None
+    val scroll = ScrollState()
+    fun around(child: View): View = element({ scope -> MeasuredBounds(this, scope) }, [child])
+    fun pane(): View {
+        val stateForPane = scroll
+        val content = frame(empty()) { this.height = Some(1600.0) }
+        return around(
+            scrollArea(content) {
+                this.state = Some(stateForPane)
+                this.scrollbars = ScrollbarVisibility.Hidden
+            }
+        )
+    }
+}
+
+private class MeasuredBounds(probe: BoundsProbe, scope: ComponentScope) : Element<Unit>(scope) {
+    private val area = scope.createArea()
+    init {
+        probe.area = Some(area)
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        context.place(area, Rect(0.0, 0.0, context.size.width, context.size.height))
+        context.children()
+    }
+}
+
+private class DetailPage {
+    val header = BoundsProbe()
+    val body = BoundsProbe()
+    val footer = BoundsProbe()
+    fun view(): View = mobileScaffold(
+        body.pane(),
+        Some(header.around(navigationBar("Detail", minimumHeight = 56.0))),
+        Some(footer.around(frame(empty()) { this.height = Some(44.0) }))
+    )
+}
+
+private class LayoutStep(
+    val size: Size,
+    val onAccepted: () -> Unit !{Throw<Throwable>}
+)
+
+// The proposal varies without relying on OS-specific window size rounding.
+private class LayoutViewport(private val props: Props<LayoutStep>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val size = props.value.size
+        val child = context.measureChild(0L, Constraints.tight(size))
+        assertEquals(size, child.size)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(LayoutMetrics(constraints.constrain(size)), Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        val step = props.value
+        context.children()
+        context
+            .onFrameComplete { frame ->
+                if (frame.submission == FrameSubmission.Accepted) step.onAccepted()
+            }
+    }
+}
+
+private class LayoutSequence(
+    private val done: () -> Unit !{Throw<Throwable>},
+    scope: ComponentScope
+) : Component(scope) {
+    private val phase = state(0L)
+    private val path = NavigationPath<Int>(0)
+    private val split = NavigationSplitState(NavigationColumn.Detail)
+    private val origin = BoundsProbe()
+    private val sidebar = BoundsProbe()
+    private val middle = BoundsProbe()
+    private val first = DetailPage()
+    private val next = DetailPage()
+    private val sizes = [
+        Size(320.0, 600.0),
+        Size(840.0, 380.0),
+        Size(1200.0, 640.0),
+        Size(1200.0, 640.0),
+        Size(1199.0, 620.0),
+        Size(839.0, 560.0)
+    ]
+    public override fun render(): View {
+        val index = phase.value
+        val content = mobileLayout { _ ->
+            val stack = navigationStack(path) { route ->
+                if (route == 0) first.view() else next.view()
+            }
+            navigationSplitView(split, sidebar.pane(), stack, content = Some(middle.pane()))
+        }
+        val reading = if (index == 3L || index == 4L) LayoutDirection.Rtl else LayoutDirection.Ltr
+        val step = LayoutStep(sizes[index]) { if (index == phase.value) checkFrame(index) }
+        return element(
+            step,
+            { input, mount -> LayoutViewport(input, mount) },
+            [origin.around(direction(content, reading))]
+        )
+    }
+    private fun checkFrame(index: Long) {
+        val size = sizes[index]
+        val w = size.width
+        val h = size.height
+        val x = origin.bounds!!.x
+        val y = origin.bounds!!.y
+        val rtl = index == 3L || index == 4L
+        val three = w >= 1200.0
+        val two = w >= 840.0
+        val inset = if (three) 632.0 else if (two) 336.0 else 0.0
+        val left = if (rtl) x else x + inset
+        val width = w - inset
+        val column = if (three) 296.0 else 0.0
+        val side = if (three) Some(Rect(if (rtl) x + w - 280.0 else x, y, 280.0, h)) else None
+        val list = if (two)
+            Some(Rect(if (rtl) x + w - column - 320.0 else x + column, y, 320.0, h))
+        else
+            None
+        assertEquals(side, sidebar.bounds, Some(f"sidebar frame ${index}"))
+        assertEquals(list, middle.bounds, Some(f"content frame ${index}"))
+        if (two) assertEquals(Size(320.0, h), middle.scroll.viewport)
+        if (three) assertEquals(Size(280.0, h), sidebar.scroll.viewport)
+        val pushed = index == 2L || index == 3L
+        val detail = if (pushed) next else first
+        val hidden = if (pushed) first else next
+        assertEquals(None, hidden.body.bounds)
+        assertEquals(
+            Some(Rect(left, y, width, 56.0)),
+            detail.header.bounds,
+            Some(f"header frame ${index}")
+        )
+        assertEquals(
+            Some(Rect(left, y + 56.0, width, h - 100.0)),
+            detail.body.bounds,
+            Some(f"body frame ${index}")
+        )
+        assertEquals(
+            Some(Rect(left, y + h - 44.0, width, 44.0)),
+            detail.footer.bounds,
+            Some(f"footer frame ${index}")
+        )
+        val scroll = detail.body.scroll
+        assertEquals(Size(width, h - 100.0), scroll.viewport)
+        assertEquals(1600.0 - (h - 100.0), scroll.maximum.y)
+        assertEquals(if (index == 0L || pushed) 0.0 else 120.0, scroll.offset.y)
+        if (index == 0L) scroll.scrollTo(Point(0.0, 120.0))
+        if (index == 1L) path.push(1)
+        if (index == 3L) assertTrue(path.pop())
+        if (index + 1L == sizes.size)
+            done()
+        else {
+            phase.value = index + 1L;
+            scope.requestFrame()
+        }
+    }
+}

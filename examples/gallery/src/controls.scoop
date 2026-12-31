@@ -1,0 +1,143 @@
+package scoop.examples.mobile
+
+import scoop.platform.time.MonotonicTimeSource
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.mobile.*
+
+/** 仅用本地样本演示录音备份的设置与监控，不访问用户文件。 */
+public fun controlsDemo(): View = component(Unit, { _, scope -> ControlsDemo(scope) })
+
+private fun streamTime(millis: Long): String {
+    val seconds = millis / 1000L
+    val remainder = seconds % 60L
+    return (seconds / 60L).toString() + (if (remainder < 10L) ":0" else ":") + remainder.toString()
+}
+
+private class ControlsDemo(scope: ComponentScope) : Component(scope) {
+    private val receiving = state(true)
+    private val original = state(true)
+    private val identifier = state("0128")
+    private val applied = state(false)
+    private val stream = LiveChartState(capacity = 240L, windowMillis = 30000L)
+    private val digits = NumberFormat(digits = 1L)
+    private val schedule = scope.createDeadline { sample() }
+    private var time = 0L
+    private val rates = [
+        2.0,
+        2.7,
+        3.6,
+        2.4,
+        3.3,
+        5.1,
+        4.8,
+        6.1,
+        5.9,
+        6.8,
+        5.5,
+        3.4,
+        3.0,
+        4.3,
+        4.7,
+        4.0,
+        2.6,
+        2.9,
+        3.5,
+        4.3,
+        3.8,
+        4.5,
+        3.4,
+        1.8,
+        2.5
+    ]
+    private fun append() {
+        val index = time / 1000L
+        stream.append(time, rates[index % rates.size] + (index % 7L).toDouble() * 0.12)
+        time += 1000L
+    }
+    private fun active(): Boolean {
+        val activity = scope.nativeWindow.activity
+        return receiving.value && activity.visible && !activity.occluded
+    }
+    private fun refresh() {
+        if (active())
+            schedule.schedule(MonotonicTimeSource.now() + Duration.seconds(1L))
+        else
+            schedule.cancel()
+    }
+    private fun sample() {
+        if (active()) append()
+        refresh()
+    }
+    public override fun onMount() {
+        while (time <= 60000L)
+            append()
+        scope.observeWindowActivity { _ -> refresh() }
+        refresh()
+    }
+
+    public override fun render(): View {
+        val capture = controlField(
+            "实时采样", binding(
+                get = { receiving.value },
+                set = { enabled ->
+                    receiving.value = enabled
+                    refresh()
+                }
+            ), description = Some("每秒生成一条模拟上传记录")
+        )
+        val chart = liveChart(
+            "上传速度", stream, domain = ChartDomain.Fixed(0.0, 8.0),
+            formatValue = { value -> digits.format(value) + " MB/s" },
+            formatTime = { millis -> streamTime(millis) }
+        )
+        val toggle = controlField(
+            "保留原始录音", original.binding(), indicator = ControlIndicator.Checkbox
+        )
+        val recording = if (original.value) 18.0 else 6.0
+        val meter = stackedMeter(
+            "本地存储  ·  32 GB",
+            [MeterSegment("录音", recording), MeterSegment("转写文稿", 2.0), MeterSegment("缓存", 4.0)],
+            capacity = Some(32.0),
+            format = Some { value, _ -> value.toLong().toString() + " GB" }
+        )
+        val code = identifier.value
+        val keys = numberPad(
+            binding(
+                get = { identifier.value },
+                set = { text ->
+                    identifier.value = text
+                    applied.value = false
+                }
+            ), maxLength = Some(4L), onCancel = Some {
+                identifier.value = ""
+                applied.value = false
+            }
+        )
+        val submit = slideButton(
+            "滑动确认编号", applied.binding(), enabled = code.charLength == 4L,
+            labels = SlideButtonLabels(completed = "已确认 " + code)
+        )
+        return column {
+            alignment = CrossAlignment.Stretch
+            spacing = 16.0
+            typography("录音备份", TypographyRole.Large)
+            add(capture)
+            add(chart)
+            typography("在曲线上拖动查看读数，横拖下方时间轴回看历史。", TypographyRole.Muted)
+            separator()
+            add(toggle)
+            add(meter)
+            separator()
+            row {
+                alignment = CrossAlignment.Center
+                justify = MainAlignment.SpaceBetween
+                typography("备份编号", TypographyRole.Large)
+                typography(if (code == "") "输入 4 位数字" else code, TypographyRole.Large)
+            }
+            add(keys)
+            add(submit)
+        }
+    }
+}

@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      tag: ${{ steps.read.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: read
+        run: |
+          echo "version=$(cat .github/scoop-version)" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+          with open("src/scoop.ui.mobile/Cone.toml", "rb") as source:
+              cone = tomllib.load(source)["cone"]
+          print(f"tag={cone['group']}/{cone['name']}/v{cone['version']}")
+          PY
+  candidate:
+    needs: plan
+    uses: ./.github/workflows/publish-cone.yml
+    with:
+      scoop-version: ${{ needs.plan.outputs.version }}
+      tag: ${{ needs.plan.outputs.tag }}
+      publish: false
+
+  mobile:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-ios
+            runner: xcode-27
+            host: ios
+          - target: aarch64-apple-ios-sim
+            runner: xcode-27
+            host: ios
+          - target: aarch64-linux-android
+            host: android
+            runner: ubuntu-26.04
+          - target: aarch64-unknown-linux-ohos
+            host: hmos
+            runner: ubuntu-26.04
+    runs-on: ${{ matrix.runner }}
+    name: Check ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: scoop-lang/scoop-base-cones/.github/actions/install-scoop@0330ff358900f3d671860cc20cf839df88e2e06bdfcb3e7564b78b6a4370a3d7
+        with:
+          version: ${{ needs.plan.outputs.version }}
+          target: ${{ matrix.target }}
+      - name: Compile the library, tests and interactive mobile gallery
+        env:
+          TARGET: ${{ matrix.target }}
+          HOST: ${{ matrix.host }}
+        run: |
+          scoop check src/scoop.ui.mobile --tests --target "$TARGET" --release
+          scoop check "examples/$HOST" --target "$TARGET" --release
+
+  tests:
+    needs: plan
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: scoop-lang/scoop-base-cones/.github/actions/install-scoop@0330ff358900f3d671860cc20cf839df88e2e06bdfcb3e7564b78b6a4370a3d7
+        with:
+          version: ${{ needs.plan.outputs.version }}
+      - name: Check formatting, run tests and build the preview host
+        run: |
+          git ls-files -z '*.scoop' | xargs -0 scoop fmt --check
+          scoop test src/scoop.ui.mobile --release
+          scoop build examples/preview --release --target-dir "$PWD/target"

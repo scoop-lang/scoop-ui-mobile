@@ -1,0 +1,274 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.graphics.text.FontCollection
+import scoop.math.max
+import scoop.math.min
+import scoop.text.trim
+import scoop.ui.*
+import scoop.ui.style.*
+
+/** Optional visual separator at the leading edge of the selected row. */
+public enum WheelSeparator {
+    None, Slash, Colon
+}
+
+/** One named column. Indices are zero-based. Labels are evaluated only for visible rows. */
+public class WheelColumn public constructor(
+    public val name: String,
+    public val index: Binding<Long>,
+    public val count: Long,
+    public val weight: Double = 1.0,
+    public val separator: WheelSeparator = WheelSeparator.None,
+    public val label: (Long) -> String !{Throw<Throwable>}
+) {
+    public constructor(
+        name: String,
+        index: Binding<Long>,
+        labels: Array<String>,
+        weight: Double = 1.0,
+        separator: WheelSeparator = WheelSeparator.None
+    )
+    : this(name, index, labels.size, weight, separator, { i -> labels[i] }) {}
+    init {
+        if (name.trim().byteLength == 0L || count < 1L || !weight.isFinite() || weight <= 0.0)
+            throw IllegalArgumentException(
+                Some("wheel requires a name, rows and positive finite weight")
+            )
+    }
+    internal fun selected(): Long {
+        val i = index.value
+        if (i < 0L || i >= count)
+            throw IllegalArgumentException(Some("wheel index is outside its column"))
+        return i
+    }
+}
+
+/** Height is in logical units before body text scaling. The middle row is always centered. */
+public class WheelOptions public constructor(
+    public val itemHeight: Double = 44.0,
+    public val visibleCount: Long = 5L,
+    public val enabled: Boolean = true,
+    public val theme: ThemeSource? = None,
+    public val fonts: FontCollection? = None,
+    public val onScrollingChange: (Boolean) -> Unit !{Throw<Throwable>} = { _ -> Unit }
+) {
+    init {
+        if (!itemHeight.isFinite() ||
+            itemHeight <=
+            0.0 ||
+            visibleCount <
+            3L ||
+            visibleCount %
+            2L ==
+            0L
+        )
+            throw IllegalArgumentException(
+                Some("itemHeight must be positive and visibleCount odd and at least three")
+            )
+    }
+}
+
+internal class WheelGroupInput(
+    val columns: Array<WheelColumn>,
+    val options: WheelOptions,
+    val commit: (Array<Long>) -> Unit !{Throw<Throwable>}
+) {
+    init {
+        if (columns.size == 0L) throw IllegalArgumentException(Some("empty wheel group"))
+        for (i in 0L..<columns.size) {
+            for (j in 0L..<i)
+                if (columns[j].name == columns[i].name)
+                    throw IllegalArgumentException(
+                        Some("wheel names must be unique within a group")
+                    )
+        }
+    }
+}
+
+/** A single controlled wheel. A changed selection commits once after snapping. */
+public fun wheelPicker(
+    column: WheelColumn,
+    options: WheelOptions = WheelOptions(),
+    key: ViewKey = ViewKey.Position,
+    onValueCommit: (Long) -> Unit !{Throw<Throwable>} = { _ -> Unit }
+): View = wheelPickerGroup([column], options, key) { indices -> onValueCommit(indices[0L]) }
+
+/** A shared band across independently scrollable columns. The callback receives indices in declaration order. */
+public fun wheelPickerGroup(
+    columns: Array<WheelColumn>,
+    options: WheelOptions = WheelOptions(),
+    key: ViewKey = ViewKey.Position,
+    onValueCommit: (Array<Long>) -> Unit !{Throw<Throwable>} = { _ -> Unit }
+): View = component(
+    WheelGroupInput(columns, options, onValueCommit),
+    { current, mount -> WheelPickerGroup(current, mount) }, key
+)
+
+// A column joins at first movement, then leaves only when its final target has been presented.
+internal class WheelBatch(
+    private val scrolling: (Boolean) -> Unit !{Throw<Throwable>},
+    private val commit: () -> Unit !{Throw<Throwable>}
+) {
+    private var active = 0L
+    private var changed = false
+    fun start() {
+        active += 1L
+        if (active == 1L) scrolling(true)
+    }
+    fun stop(dirty: Boolean, cancelled: Boolean = false) {
+        active -= 1L
+        changed = changed || (dirty && !cancelled)
+        if (active != 0L) return
+        val publish = changed && !cancelled
+        changed = false
+        scrolling(false)
+        if (publish) commit()
+    }
+}
+
+internal class WheelMetrics(
+    val options: WheelOptions,
+    val theme: Theme,
+    val highContrast: Boolean = false
+) {
+    val scale = theme.tokens.typography.body.fontSize / 14.0
+    val height = max(44.0, options.itemHeight * scale)
+    val size = height * options.visibleCount.toDouble()
+}
+
+internal class WheelInput(
+    val column: WheelColumn,
+    val selected: Long,
+    val metrics: WheelMetrics,
+    val batch: WheelBatch
+)
+
+private class BandInput(val columns: Array<WheelColumn>, val metrics: WheelMetrics)
+
+/** Mounted coordinator for wheelPicker and wheelPickerGroup. */
+public class WheelPickerGroup internal constructor(
+    private val props: Props<WheelGroupInput>,
+    scope: ComponentScope
+) : Component(scope) {
+    private val ambient = askOrNone<Context<ThemeSource>>()
+    private val batch = WheelBatch(
+        { busy -> if (scope.isMounted) props.value.options.onScrollingChange(busy) },
+        {
+            if (scope.isMounted && props.value.options.enabled) {
+                val input = props.value
+                input.commit(Array<Long>(input.columns.size) { i -> input.columns[i].selected() })
+            }
+        }
+    )
+    public override fun render(): View {
+        val input = props.value
+        val source = input.options.theme ?:
+            ambient ?:
+            throw MissingContextException(Some("ThemeSource is not bound"))
+        val metrics = WheelMetrics(
+            input.options,
+            source.read(scope),
+            scope.interactionPreferences.highContrast ?: false
+        )
+        val children = Array<View>(input.columns.size) { i ->
+            val column = input.columns[i]
+            element(
+                WheelInput(column, column.selected(), metrics, batch),
+                { current, mount -> WheelPicker(current, mount) },
+                key = ViewKey.Text(column.name)
+            )
+        }
+        return element(
+            BandInput(input.columns, metrics),
+            { current, mount -> WheelBand(current, mount) },
+            children
+        )
+    }
+}
+
+internal fun wheelRects(columns: Array<WheelColumn>, size: Size, rtl: Boolean): Array<Rect> {
+    var total = 0.0
+    for (column in columns)
+        total += column.weight
+    if (!total.isFinite()) throw IllegalArgumentException(Some("wheel weight sum overflow"))
+    val result = ArrayList<Rect>()
+    var x = 0.0
+    var used = 0.0
+    for (i in 0L..<columns.size) {
+        used += columns[i].weight
+        val end = size.width * (used / total)
+        result.add(Rect(if (rtl) size.width - end else x, 0.0, end - x, size.height))
+        x = end
+    }
+    return result.toArray()
+}
+
+private class WheelBand(private val props: Props<BandInput>, scope: ComponentScope) :
+    Element<Array<Rect>>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Array<Rect>
+    > {
+        val input = props.value
+        val size = constraints
+            .constrain(
+                Size(constraints.maxWidth ?: 320.0 * input.metrics.scale, input.metrics.size)
+            )
+        val rects = wheelRects(input.columns, size, context.layoutDirection == LayoutDirection.Rtl)
+        for (i in 0L..<context.childCount) {
+            context.measureChild(i, Constraints.tight(rects[i].size))
+            context.placeChild(i, rects[i].origin)
+        }
+        return LayoutResult(LayoutMetrics(size), rects)
+    }
+    public override fun scene(context: SceneContext, measured: Array<Rect>) {
+        val size = context.size
+        val input = props.value
+        val rtl = context.layoutDirection == LayoutDirection.Rtl
+        context
+            .draw { paint ->
+                drawWheelBand(paint.canvas, size, input.metrics, input.columns, measured, rtl)
+            }
+        context.children()
+    }
+}
+
+internal fun drawWheelBand(
+    canvas: Canvas,
+    size: Size,
+    metrics: WheelMetrics,
+    columns: Array<WheelColumn>,
+    rects: Array<Rect>,
+    rtl: Boolean
+) {
+    val height = min(metrics.height, size.height)
+    val center = size.height * 0.5
+    val bounds = Rect(0.0, center - height * 0.5, size.width, height)
+    val radius = metrics.theme.tokens.corners.medium * metrics.scale
+    val palette = metrics.theme.tokens.palette
+    canvas.drawRoundRect(bounds, radius, radius, Paint(palette.muted.background))
+    val ink = if (metrics.options.enabled) palette.background.foreground else palette.disabledText
+    val scale = min(min(metrics.scale, 1.5), height / 20.0)
+    for (i in 1L..<columns.size) {
+        val x = rects[i].x + (if (rtl) rects[i].width else 0.0)
+        if (x < 4.0 || x > size.width - 4.0) continue
+        when (columns[i].separator) {
+            case None -> Unit
+
+            case Colon -> {
+                canvas.drawCircle(Point(x, center - 3.5 * scale), 1.4 * scale, Paint(ink))
+                canvas.drawCircle(Point(x, center + 3.5 * scale), 1.4 * scale, Paint(ink))
+            }
+
+            case Slash ->
+                canvas
+                    .drawLine(
+                        Point(x - 1.8 * scale, center + 6.0 * scale), Point(
+                            x + 1.8 * scale,
+                            center - 6.0 * scale
+                        ),
+                        Paint(palette.muted.foreground, PaintingStyle.Stroke, 1.25 * scale)
+                    )
+        }
+    }
+}

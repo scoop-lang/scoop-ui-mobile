@@ -1,0 +1,190 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.ui.*
+import scoop.ui.style.*
+import scoop.test.*
+
+@Test
+private class ResponsiveLayoutTest {
+    @Test
+    fun `independent classes follow safe window and survive a keyboard opening`() {
+        val phone = MobileMetrics(Size(390.0, 844.0), Insets(top = 47.0, bottom = 34.0), 300.0)
+        assertEquals(SizeClass.Compact, phone.horizontal)
+        assertEquals(SizeClass.Regular, phone.vertical)
+        assertEquals(463.0, phone.visibleHeight)
+        assertEquals(MobileOrientation.Portrait, phone.orientation)
+        val rotated = MobileMetrics(Size(844.0, 390.0), Insets(left = 44.0, right = 44.0), 500.0)
+        assertEquals(MobileOrientation.Landscape, rotated.orientation)
+        assertEquals(SizeClass.Regular, rotated.horizontal)
+        assertEquals(SizeClass.Compact, rotated.vertical)
+        assertEquals(0.0, rotated.visibleHeight)
+        val threshold = MobileMetrics(Size(600.0, 480.0))
+        assertEquals(SizeClass.Regular, threshold.horizontal)
+        assertEquals(SizeClass.Regular, threshold.vertical)
+        assertEquals(
+            SizeClass.Compact,
+            MobileMetrics(Size(600.0, 600.0), Insets(left = 1.0)).horizontal
+        )
+        assertEquals(1, MobileMetrics(Size(0.0, 0.0)).columns(120.0))
+        assertEquals(3, MobileMetrics(Size(1024.0, 768.0)).columns(270.0))
+        assertFailsWith<IllegalArgumentException> {
+            MobileBreakpoints(regularWidth = 920.0, wide = 800.0)
+        }
+        assertFailsWith<IllegalArgumentException> { threshold.columns(0.0) }
+    }
+    @Test
+    fun `flow wraps exactly at the boundary and aligns mixed text baselines`() {
+        val options = FlowOptions(
+            8.0, 6.0, LogicalInsets(10.0, 6.0, 4.0, 8.0), FlowAlignment.Baseline,
+            FlowJustification.Start, false, true, [false, false, false]
+        )
+        val sizes = [
+            LayoutMetrics(Size(44.0, 24.0), Some(18.0)),
+            LayoutMetrics(Size(34.0, 28.0), Some(13.0)),
+            LayoutMetrics(Size(32.0, 30.0))
+        ]
+        val ltr = planFlow(options, sizes, Constraints(maxWidth = Some(100.0)), LayoutDirection.Ltr)
+        assertEquals(Size(100.0, 83.0), ltr.size)
+        assertEquals(Point(10.0, 6.0), ltr.positions[0L])
+        assertEquals(Point(62.0, 11.0), ltr.positions[1L])
+        assertEquals(Point(10.0, 45.0), ltr.positions[2L])
+        assertEquals(Some(24.0), ltr.baseline)
+        val rtl = planFlow(options, sizes, Constraints(maxWidth = Some(100.0)), LayoutDirection.Rtl)
+        assertEquals(Point(46.0, 6.0), rtl.positions[0L])
+        assertEquals(Point(4.0, 11.0), rtl.positions[1L])
+        val smaller = planFlow(
+            options,
+            sizes,
+            Constraints(maxWidth = Some(99.0)),
+            LayoutDirection.Ltr
+        )
+        assertEquals(53.0, smaller.positions[1L].y)
+        assertEquals(36.0, smaller.positions[2L].y)
+    }
+    @Test
+    fun `forced breaks and non-stretched final rows honor natural sizes`() {
+        val options = FlowOptions(
+            8.0,
+            4.0,
+            LogicalInsets(),
+            FlowAlignment.Top,
+            FlowJustification.SpaceBetween,
+            false,
+            true,
+            [false, false, true, false]
+        )
+        val items = Array<LayoutMetrics>(4L) { _ -> LayoutMetrics(Size(30.0, 20.0)) }
+        val grid = planFlow(
+            options,
+            items,
+            Constraints(maxWidth = Some(120.0)),
+            LayoutDirection.Ltr
+        )
+        assertEquals(Point(90.0, 0.0), grid.positions[1L])
+        assertEquals(Point(38.0, 24.0), grid.positions[3L])
+        assertEquals(
+            Size(68.0, 44.0),
+            planFlow(options, items, Constraints(), LayoutDirection.Ltr).size
+        )
+        assertEquals(Size(0.0, 0.0), planFlow(options, [], Constraints(), LayoutDirection.Ltr).size)
+        assertEquals(2, gridColumns(328.0, 160.0, 4, 8.0))
+        assertEquals(1, gridColumns(327.5, 160.0, 4, 8.0))
+    }
+    @Test
+    fun `navigation distinguishes repeated routes and ignores stale destinations`() {
+        val path = NavigationPath("inbox")
+        assertFalse(path.pop())
+        val id = path.push("message")
+        val next = path.push("message")
+        assertTrue(next != id)
+        assertTrue(path.popTo(id))
+        assertFalse(path.popTo(next))
+        path.replace("edit")
+        assertEquals("edit", path.current)
+        assertFalse(path.popTo(id))
+        assertTrue(path.popToRoot())
+        assertEquals("inbox", path.current)
+        path.reset(["files", "recent", "info"])
+        assertEquals(3L, path.depth)
+        assertFailsWith<IllegalArgumentException> { path.reset([]) }
+        assertEquals("info", path.current)
+    }
+    @Test
+    fun `split keeps leading pair or trailing pair and collapses below each minimum`() {
+        val columns = SplitColumns()
+        val s = NavigationSplitState()
+        val detail = NavigationColumn.Detail
+        assertEquals(1L, columns.visibleColumns(839.0, true, s.preferred.value).size)
+        assertEquals(
+            NavigationColumn.Content,
+            columns.visibleColumns(840.0, true, s.preferred.value)[1L]
+        )
+        s.show(detail)
+        assertEquals(detail, columns.visibleColumns(325.0, true, s.preferred.value)[0L])
+        assertEquals(
+            NavigationColumn.Content,
+            columns.visibleColumns(900.0, true, s.preferred.value)[0L]
+        )
+        assertEquals(3L, columns.visibleColumns(1200.0, true, detail).size)
+        assertEquals(2L, columns.visibleColumns(1600.0, false, detail).size)
+        assertEquals(1L, columns.visibleColumns(400.0, true, detail, ColumnVisibility.All).size)
+        assertEquals(2L, columns.visibleColumns(670.0, false, detail, ColumnVisibility.All).size)
+        assertTrue(s.back(true))
+        assertEquals(NavigationColumn.Content, s.preferred.value)
+        assertTrue(s.back(true))
+        assertFalse(s.back(true))
+    }
+    @Test
+    fun `back dispatch falls through once and stops at the newest active handler`() {
+        val back = MobileBackDispatcher()
+        val root = NavigationPath("root")
+        root.push("detail")
+        val page = MobileBackHandler { root.pop() }
+        val modal = MobileBackHandler { true }
+        page.attach(Some(back))
+        handle(Context(back)) {
+            modal.attach()
+        }
+        assertTrue(back.dispatch())
+        assertEquals(2L, root.depth)
+        modal.close()
+        modal.close()
+        assertTrue(back.dispatch())
+        assertFalse(back.dispatch())
+        page.close()
+        assertFalse(back.dispatch())
+    }
+    @Test
+    fun `a back handler may unregister a lower handler during dispatch`() {
+        val back = MobileBackDispatcher()
+        val lower = MobileBackHandler { true }
+        val upper = MobileBackHandler {
+            lower.close()
+            assertTrue(back.dispatch())
+            false
+        }
+        lower.attach(Some(back))
+        upper.attach(Some(back))
+        assertFalse(back.dispatch())
+        upper.close()
+        assertFalse(back.dispatch())
+    }
+    @Test
+    fun `an initially open sheet receives back before its page`() {
+        val host = MobileBackDispatcher()
+        val overlay = BackLayer()
+        val handle = OverlayHandle()
+        overlay.update(true, handle)
+        handle(Context(host)) {
+            overlay.mount()
+        }
+        assertTrue(host.dispatch())
+        overlay.update(false, handle)
+        assertFalse(host.dispatch())
+        overlay.update(true, handle)
+        assertTrue(host.dispatch())
+        overlay.unmount()
+        assertFalse(host.dispatch())
+    }
+}

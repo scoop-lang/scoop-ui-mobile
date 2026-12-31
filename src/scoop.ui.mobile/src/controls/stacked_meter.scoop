@@ -1,0 +1,197 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.math.*
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.window.accessibility.*
+
+/** 分段比例计的一项，未指定颜色时按顺序使用主题图表色。 */
+public struct MeterSegment(val label: String, val value: Double, val color: Color? = None)
+
+internal fun meterAmount(value: Double): Double = if (value.isFinite() && value > 0.0)
+    value
+else
+    0.0
+
+// 先按最大数值缩放，避免多个有限数相加溢出。
+internal fun meterShares(segments: Array<MeterSegment>, capacity: Double?): Array<Double> {
+    val limit = capacity ?: 0.0
+    if (capacity != None && (!limit.isFinite() || limit <= 0.0))
+        throw IllegalArgumentException(Some("capacity must be finite and positive"))
+    var scale = limit
+    for (part in segments)
+        scale = max(scale, meterAmount(part.value))
+    val unit = if (scale > 0.0) scale else 1.0
+    var sum = 0.0
+    for (part in segments)
+        sum += meterAmount(part.value) / unit
+    val total = max(sum, limit / unit)
+    return Array<Double>(segments.size) { i ->
+        if (total == 0.0) 0.0 else meterAmount(segments[i].value) / unit / total
+    }
+}
+
+private class MeterInput(
+    val title: String,
+    val segments: Array<MeterSegment>,
+    val shares: Array<Double>,
+    val height: Double,
+    val legend: Boolean,
+    val format: ((Double, Double) -> String !{Throw<Throwable>})?
+)
+
+private class MeterDrawing(
+    val shares: Array<Double>,
+    val colors: Array<Color>,
+    val background: Color,
+    val height: Double,
+    val summary: String
+)
+
+private class MeterTrack(private val props: Props<MeterDrawing>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val semantics = scope.semantics(SemanticRole.Image)
+    public override fun update(): UiInvalidation {
+        semantics.update(SemanticProperties(name = Some(props.value.summary)))
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > = LayoutResult(
+        LayoutMetrics(
+            constraints
+                .constrain(
+                    Size(constraints.maxWidth ?: 240.0, props.value.height)
+                )
+        ),
+        Unit
+    )
+
+    public override fun scene(context: SceneContext, layout: Unit) {
+        val input = props.value
+        val size = context.size
+        val bounds = Rect(0.0, 0.0, size.width, size.height)
+        val rtl = context.layoutDirection == LayoutDirection.Rtl
+        context.semantics(semantics, bounds)
+        context
+            .draw { paint ->
+                val radius = size.height * 0.5
+                paint.canvas.drawRoundRect(bounds, radius, radius, Paint(input.background))
+                var start = 0.0
+                for (i in 0L..<input.shares.size) {
+                    val end = min(size.width, start + input.shares[i] * size.width)
+                    if (end <= start) continue
+                    // 分隔间隙随窄分段缩小，保留非零的小比例。
+                    val inset = min(1.0, (end - start) * 0.12)
+                    val left = if (start > 0.0) start + inset else start
+                    val right = if (end < size.width - 0.001) end - inset else end
+                    val rect = Rect(
+                        if (rtl) size.width - right else left,
+                        0.0, right - left, size.height
+                    )
+                    val r = min(radius, rect.width * 0.5)
+                    paint.canvas.drawRoundRect(rect, r, r, Paint(input.colors[i]))
+                    start = end
+                }
+            }
+    }
+}
+
+private class LegendDot(private val color: Props<Color>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > = LayoutResult(LayoutMetrics(constraints.constrain(Size(10.0, 10.0))), Unit)
+    public override fun scene(context: SceneContext, layout: Unit) {
+        val size = context.size
+        context
+            .draw { p ->
+                p
+                    .canvas
+                    .drawCircle(
+                        Point(size.width * 0.5, size.height * 0.5),
+                        min(size.height, size.width) * 0.5, Paint(color.value)
+                    )
+            }
+    }
+}
+
+private class StackedMeter(private val props: Props<MeterInput>, scope: ComponentScope) :
+    Component(scope) {
+    private val themes = controlsThemeSource()
+    private val percent = NumberFormat(style = NumberStyle.Percent, digits = 1L)
+    public override fun render(): View {
+        val input = props.value
+        val palette = themes.read(scope).tokens.palette
+        val chart = palette.chart
+        val defaults = [chart.one, chart.two, chart.three, chart.four, chart.five]
+        val colors = Array<Color>(input.segments.size) { i ->
+            input.segments[i].color ?: defaults[i % defaults.size]
+        }
+        val values = Array<String>(input.segments.size) { i ->
+            val fraction = input.shares[i]
+            when (input.format) {
+                case Some(val format) -> format(meterAmount(input.segments[i].value), fraction)
+                case None -> percent.format(fraction)
+            }
+        }
+        var summary = input.title
+        for (i in 0L..<values.size)
+            summary += f"，${input.segments[i].label} ${values[i]}"
+        val track = MeterDrawing(
+            input.shares,
+            colors,
+            palette.muted.background,
+            input.height,
+            summary
+        )
+        val hidden = ComponentSemantics(hidden = true)
+        return column {
+            spacing = 10.0
+            alignment = CrossAlignment.Stretch
+            label(input.title) {
+                semantics = hidden;
+                style { weight = Some(600) }
+            }
+            add(element(track, { current, mount -> MeterTrack(current, mount) }))
+            if (input.legend)
+                for (i in 0L..<input.segments.size) {
+                    row {
+                        spacing = 8.0
+                        alignment = CrossAlignment.Center
+                        add(element(colors[i], { color, mount -> LegendDot(color, mount) }))
+                        item(
+                            scoop.ui.component.label(input.segments[i].label) { semantics = hidden }
+                        ) { grow = 1.0 }
+                        label(values[i]) {
+                            semantics = hidden
+                            style { color = Some(palette.muted.foreground) }
+                        }
+                    }
+                }
+        }
+    }
+}
+
+/**
+ * 以总量和 capacity 中较大者为分母，保留未使用的容量。
+ * 负值或非有限值计作零。format 接收清理后的数值和 0..1 占比。
+ */
+public fun stackedMeter(
+    title: String,
+    segments: Array<MeterSegment>,
+    capacity: Double? = None,
+    height: Double = 12.0,
+    showLegend: Boolean = true,
+    format: ((Double, Double) -> String !{Throw<Throwable>})? = None,
+    key: ViewKey = ViewKey.Position
+): View {
+    if (!height.isFinite() || height <= 0.0)
+        throw IllegalArgumentException(Some("meter height must be finite and positive"))
+    return component(
+        MeterInput(title, segments, meterShares(segments, capacity), height, showLegend, format),
+        { props, scope -> StackedMeter(props, scope) }, key
+    )
+}

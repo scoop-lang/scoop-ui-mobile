@@ -1,0 +1,91 @@
+package scoop.examples.mobile
+
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.mobile.*
+import scoop.ui.style.*
+
+internal fun inboxDemo(split: NavigationSplitState, columns: SplitColumns): View = component(
+    split,
+    { props, scope -> Inbox(props.value, columns, scope) }
+)
+
+private class Inbox(
+    private val split: NavigationSplitState,
+    private val columns: SplitColumns,
+    scope: ComponentScope
+) : Component(scope) {
+    private val folders = ["所有录音", "个人收藏"]
+    private val notes = ["春日街景", "创作手记", "周五例会"]
+    private val durations = ["01:36", "04:50", "28:15"]
+    private val folder = state(0L)
+    private val note = state(0L)
+
+    private fun list(
+        title: String,
+        entries: Array<String>,
+        selected: Long,
+        open: (Long) -> Unit !{Throw<Throwable>}
+    ): View {
+        val selectedItems = Array<View>(entries.size) { i ->
+            button(entries[i], { open(i) }) {
+                variant = if (i == selected) ButtonVariant.Secondary else ButtonVariant.Ghost
+                size = ButtonSize.Lg
+            }
+        }
+        val content = column {
+            alignment = CrossAlignment.Stretch
+            spacing = 12.0
+            padding = Insets.all(12.0)
+            typography(title, TypographyRole.Large)
+            for (i in 0L..<selectedItems.size)
+                add(selectedItems[i])
+        }
+        return scrollArea(content)
+    }
+    public override fun render(): View {
+        val menu = list("资料库", folders, folder.value) { i ->
+            folder.value = i
+            note.value = 0L
+            split.show(NavigationColumn.Content)
+        }
+        val items = if (folder.value == 0L) notes else [notes[0L]]
+        val files = list(folders[folder.value], items, note.value) { i ->
+            note.value = i
+            split.show(NavigationColumn.Detail)
+        }
+        val summary = tileText(notes[note.value], durations[note.value])
+        val showAll = button("资料库", { split.show(NavigationColumn.Sidebar) }) {
+            variant = ButtonVariant.Outline
+        }
+        val showFiles = button("录音列表", { split.show(NavigationColumn.Content) }) {
+            variant = ButtonVariant.Outline
+        }
+        val footer = row {
+            spacing = 12.0
+            padding = Insets.all(12.0)
+            justify = MainAlignment.Center
+            add(showAll)
+            add(showFiles)
+        }
+        val panes = navigationSplitView(
+            split,
+            menu,
+            summary,
+            Some(files),
+            columns
+        )
+        return mobileScaffold(panes, bottomBar = Some(footer))
+    }
+}
+
+private fun tileText(name: String, duration: String): View {
+    val content = column {
+        spacing = 12.0
+        padding = Insets.all(12.0)
+        typography("录音详情", TypographyRole.Large)
+        typography(name, TypographyRole.H3)
+        typography(duration, TypographyRole.Muted)
+    }
+    return scrollArea(content)
+}

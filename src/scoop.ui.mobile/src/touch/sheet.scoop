@@ -1,0 +1,169 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.icons.lucide.x as closeGlyph
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.window.*
+
+private class TouchKeyboard(private val scope: ComponentScope) {
+    private val overlap = state(0.0)
+    val height: Double get() = overlap.value
+    fun mount() {
+        val window = scope.nativeWindow
+        update(window.metrics, window.softwareKeyboard)
+        scope
+            .observeWindow(window) { event ->
+                when (event) {
+                    case SoftwareKeyboardChanged(val next) -> update(window.metrics, next)
+                    case GeometryChanged(val next) -> update(Some(next), window.softwareKeyboard)
+                    else -> {}
+                }
+            }
+    }
+    private fun update(metrics: WindowMetrics?, keyboard: SoftwareKeyboardState) {
+        val next = readMetrics(metrics, keyboard, MobileBreakpoints()).keyboardInset
+        if (overlap.value != next) overlap.value = next
+    }
+}
+
+private fun <T> emptySlot(slot: T?): Boolean = when (slot) {
+    case Some(_) -> false
+    case None -> true
+}
+
+private class BottomSheetInput(
+    val open: Binding<Boolean>,
+    val content: View,
+    val options: DrawerBuilder.() -> Unit !{Throw<Throwable>}
+)
+
+/**
+ * 带拖动手柄、内容滚动和键盘避让的底部弹层。通过 DrawerBuilder 配置标题、
+ * 触发器、焦点、吸附档位或关闭策略。宿主已应用窗口安全区。
+ */
+public fun bottomSheet(
+    open: Binding<Boolean>,
+    content: View,
+    key: ViewKey = ViewKey.Position,
+    configure: DrawerBuilder.() -> Unit !{Throw<Throwable>} = {}
+): View = component(
+    BottomSheetInput(open, content, configure),
+    { props, scope -> BottomSheet(props, scope) },
+    key
+)
+
+private class BottomSheet(private val props: Props<BottomSheetInput>, scope: ComponentScope) :
+    Component(scope) {
+    private val keyboard = TouchKeyboard(scope)
+    private val back = BackLayer()
+    private val fallback = OverlayHandle()
+    public override fun onUnmount() {
+        back.unmount()
+    }
+    public override fun onMount() {
+        keyboard.mount()
+        back.mount()
+    }
+    public override fun render(): View {
+        val input = props.value
+        val inset = if (input.open.value) keyboard.height else 0.0
+        val setup = input.options
+        val owner = this
+        return drawer(input.open, input.content) {
+            viewportGap = 24.0
+            dragThreshold = 8.0
+            scrollable = true
+            swipeHandle { visible = true }
+            showCloseButton = true
+            close(icon(closeGlyph) { size = 20.0 }) {
+                semantics = ComponentSemantics(name = Some("关闭"))
+                size = ButtonSize.Icon
+                variant = ButtonVariant.Ghost
+                style { surface { minimumSize = Some(Size(44.0, 44.0)) } }
+            }
+            backdrop = Some(Paint(Color.Black.withAlpha(0.32)))
+            style {
+                corners(
+                    Corners
+                        .Logical(
+                            topStart = Size(24.0, 24.0),
+                            topEnd = Size(24.0, 24.0)
+                        )
+                )
+                border(None)
+            }
+            this.setup()
+            val effective = handle ?: owner.fallback
+            handle = Some(effective)
+            owner.back.update(input.open.value, effective)
+            side = SheetSide.Bottom
+            // 无标题时也给关闭按钮留出自己的触控区域。
+            if (showCloseButton && emptySlot(header) && emptySlot(title) && emptySlot(description))
+                header(frame(empty()) { height = Some(28.0) })
+            if (inset > 0.0) {
+                // 有键盘时暂时全高显示。保留原始 snap 绑定，收键盘后恢复。
+                if (snapPoints.size > 0L || height != None) {
+                    snapPoints = [DrawerSnapPoint.Fraction(1.0)]
+                    snap = None
+                    height = None
+                }
+                val actions = footer
+                footer(
+                    column {
+                        alignment = CrossAlignment.Stretch
+                        when (actions) {
+                            case Some(val view) -> add(view)
+                            case None -> {}
+                        }
+                        frame(empty()) { height = Some(inset) }
+                    }
+                )
+            }
+        }
+    }
+}
+
+private class SheetMenuInput(
+    val open: Binding<Boolean>,
+    val title: String,
+    val actions: Array<MobileAction>,
+    val options: DrawerBuilder.() -> Unit !{Throw<Throwable>}
+)
+
+/** 底部操作菜单。通过 trigger 设置可见按钮，也可直接写入 open 打开。 */
+public fun bottomSheetMenu(
+    open: Binding<Boolean>,
+    title: String,
+    actions: Array<MobileAction>,
+    key: ViewKey = ViewKey.Position,
+    configure: DrawerBuilder.() -> Unit !{Throw<Throwable>} = {}
+): View {
+    checkMobileActions(actions)
+    return component(
+        SheetMenuInput(open, title, actions, configure),
+        { props, scope -> BottomSheetMenu(props, scope) },
+        key
+    )
+}
+
+private class BottomSheetMenu(private val props: Props<SheetMenuInput>, scope: ComponentScope) :
+    Component(scope) {
+    private val local = OverlayHandle()
+    private var current = local
+    private val navigation = TouchFocusList()
+    public override fun render(): View {
+        val input = props.value
+        val setup = input.options
+        val owner = this
+        val menu = navigation
+            .actions(input.actions, TouchActionLayout.Menu) { owner.current.requestClose() }
+        return bottomSheet(input.open, menu) {
+            title(input.title)
+            this.setup()
+            owner.current = handle ?: owner.local
+            handle = Some(owner.current)
+        }
+    }
+}

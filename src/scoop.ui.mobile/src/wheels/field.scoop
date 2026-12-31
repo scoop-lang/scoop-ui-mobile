@@ -1,0 +1,171 @@
+package scoop.ui.mobile
+
+import scoop.datetime.LocalDateTime
+import scoop.graphics.Size
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.component.button as fieldButton
+
+/** Text and callbacks for the bottom-sheet field. */
+public class DateTimePickerBuilder internal constructor() {
+    public var title: String = "选择日期和时间"
+    public var confirmLabel: String = "确认"
+    public var cancelLabel: String = "取消"
+    public var rejectedLabel: String = "此时间不可用，请重新选择"
+    public var format: ((LocalDateTime) -> String !{Throw<Throwable>})? = None
+    public var onConfirm: (LocalDateTime) -> Unit !{Throw<Throwable>} = { _ -> Unit }
+    public var onCancel: () -> Unit !{Throw<Throwable>} = {}
+    public var key: ViewKey = ViewKey.Position
+}
+
+internal class DateFieldInput(
+    val bound: Binding<LocalDateTime>,
+    val range: WheelDateTimeRange,
+    val options: WheelDateTimeOptions,
+    val field: DateTimePickerBuilder
+)
+
+/** A field with a draft isolated from the application binding until the user confirms. */
+public fun dateTimePicker(
+    value: Binding<LocalDateTime>,
+    range: WheelDateTimeRange,
+    options: WheelDateTimeOptions = WheelDateTimeOptions(),
+    configure: DateTimePickerBuilder.() -> Unit = {}
+): View {
+    val field = DateTimePickerBuilder()
+    field.configure()
+    return component(
+        DateFieldInput(value, range, options, field),
+        { current, mount -> DateTimePicker(current, mount) },
+        field.key
+    )
+}
+
+internal class DateTimeSession(private val read: () -> DateFieldInput !{Throw<Throwable>}) {
+    private val draft = state<LocalDateTime?>(None)
+    val busy = state(false)
+    val rejected = state(false)
+    val open = binding<Boolean>(
+        { draft.value != None },
+        { visible ->
+            if (visible && draft.value == None && read().options.wheel.enabled) {
+                draft.value = Some(read().bound.value)
+                rejected.value = false
+                busy.value = false
+            } else if (!visible) cancel()
+        }
+    )
+    val selection = binding<LocalDateTime>(
+        { read().range.constrain(draft.value ?: read().bound.value) },
+        { next ->
+            if (draft.value != None && read().range.accepts(next)) {
+                draft.value = Some(next)
+                if (rejected.value) rejected.value = false
+            }
+        }
+    )
+    fun cancel() {
+        if (draft.value == None) return
+        draft.value = None
+        read().field.onCancel()
+    }
+    fun confirm() {
+        val input = read()
+        if (draft.value == None || busy.value || !input.options.wheel.enabled) return
+        val next = selection.value
+        if (input.bound.value != next) input.bound.value = next
+        if (input.bound.value != next) {
+            rejected.value = true
+            return
+        }
+        draft.value = None
+        input.field.onConfirm(next)
+    }
+}
+
+/** Mounted trigger and modal drawer. Esc, backdrop and handle dismissal discard the draft. */
+public class DateTimePicker internal constructor(
+    private val props: Props<DateFieldInput>,
+    scope: ComponentScope
+) : Component(scope) {
+    private val session = DateTimeSession { props.value }
+    private fun footer(input: DateFieldInput): View {
+        val options = input.options.wheel
+        val cancel = fieldButton(input.field.cancelLabel, { session.cancel() }) {
+            variant = ButtonVariant.Secondary
+            size = ButtonSize.Lg
+            style { surface { minimumSize = Some(Size(44.0, 46.0)) } }
+            theme = options.theme
+            fonts = options.fonts
+        }
+        val ready = options.enabled && !session.busy.value
+        val confirm = fieldButton(input.field.confirmLabel, { session.confirm() }) {
+            enabled = ready
+            size = ButtonSize.Lg
+            style { surface { minimumSize = Some(Size(44.0, 46.0)) } }
+            theme = options.theme
+            fonts = options.fonts
+        }
+        return row {
+            spacing = 12.0
+            item(cancel) {
+                basis = FlexBasis.Fixed(0.0);
+                grow = 1.0
+            }
+            item(confirm) {
+                basis = FlexBasis.Fixed(0.0);
+                grow = 1.0
+            }
+        }
+    }
+    public override fun render(): View {
+        val input = props.value
+        val current = input.bound.value
+        if (!input.range.accepts(current))
+            throw IllegalArgumentException(Some("invalid date-time field value"))
+        val display = when (input.field.format) {
+            case Some(val format) -> format(current)
+            case None -> input.options.text(current)
+        }
+        val wheel = input.options.wheel
+        val tracked = WheelOptions(
+            wheel.itemHeight,
+            wheel.visibleCount,
+            wheel.enabled,
+            wheel.theme,
+            wheel.fonts
+        ) { moving ->
+            if (scope.isMounted) {
+                session.busy.value = moving
+                props.value.options.wheel.onScrollingChange(moving)
+            }
+        }
+        val options = WheelDateTimeOptions(
+            input.options.columns,
+            input.options.clock,
+            input.options.labels,
+            tracked
+        )
+        val picker = wheelDateTimePicker(session.selection, input.range, options)
+        val buttons = footer(input)
+        val failed = session.rejected.value
+        return bottomSheet(session.open, picker) {
+            theme = wheel.theme
+            fonts = wheel.fonts
+            title(input.field.title)
+            if (failed) description(input.field.rejectedLabel)
+            trigger(display) {
+                size = ButtonSize.Lg
+                style { surface { minimumSize = Some(Size(44.0, 46.0)) } }
+                enabled = wheel.enabled
+                fonts = wheel.fonts
+                semantics = ComponentSemantics(name = Some(input.field.title + " " + display))
+            }
+            swipeHandle {
+                visible = true;
+                only = true
+            }
+            footer(buttons)
+        }
+    }
+}

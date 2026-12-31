@@ -1,0 +1,100 @@
+package scoop.ui.mobile
+
+import scoop.ui.*
+
+/** One dispatcher per scene. Call on the UI thread, after the IME has declined back. */
+public class MobileBackDispatcher public constructor() {
+    private val entries = ArrayList<MobileBackHandler>()
+    private var dispatching = false
+    internal fun attach(handler: MobileBackHandler) {
+        entries.add(handler)
+    }
+    internal fun detach(handler: MobileBackHandler) {
+        for (i in 0L..<entries.size) {
+            if (entries[i] === handler) {
+                entries.removeAt(i)
+                return
+            }
+        }
+    }
+    /** Newest active handler first. A false return lets the platform continue with its default action. */
+    public fun dispatch(): Boolean {
+        if (dispatching) return true
+        dispatching = true
+        try {
+            val snapshot = entries.toArray()
+            var i = snapshot.size
+            while (i > 0L) {
+                i -= 1L
+                if (snapshot[i].offer(this)) return true
+            }
+            return false
+        } finally {
+            dispatching = false
+        }
+    }
+}
+
+/** Register in onMount and close in onUnmount. Registration is optional for standalone controls. */
+public class MobileBackHandler public constructor(
+    private val consume: () -> Boolean !{Throw<Throwable>}
+) : Closeable {
+    private var host: MobileBackDispatcher? = None
+    public fun attach(
+        dispatcher: MobileBackDispatcher? = askOrNone<Context<MobileBackDispatcher>>()
+    ) {
+        close()
+        host = dispatcher
+        dispatcher?.attach(this)
+    }
+    internal fun offer(owner: MobileBackDispatcher): Boolean {
+        val current = host ?: return false
+        return current === owner && consume()
+    }
+    public override fun close() {
+        host?.detach(this)
+        host = None
+    }
+}
+
+/** Reordering open sessions follows presentation order, independent of component mount order. */
+internal class BackLayer {
+    private var dispatcher: MobileBackDispatcher? = None
+    private var layer: OverlayHandle? = None
+    private val listener = MobileBackHandler {
+        val current = layer
+        when (current) {
+            case None -> false
+
+            case Some(val handle) -> {
+                if (handle.isOpen) handle.requestClose()
+                true
+            }
+        }
+    }
+    fun mount() {
+        dispatcher = askOrNone<Context<MobileBackDispatcher>>()
+        // A menu can first enter the tree already open. Initial render precedes onMount.
+        when (layer) {
+            case Some(_) -> listener.attach(dispatcher)
+            case None -> {}
+        }
+    }
+    fun update(open: Boolean, handle: OverlayHandle) {
+        if (open) {
+            when (layer) {
+                case None -> listener.attach(dispatcher)
+                else -> {}
+            }
+            layer = Some(handle)
+        } else {
+            layer = None
+            listener.close()
+        }
+    }
+    fun unmount() {
+        listener.close()
+        layer = None
+        dispatcher = None
+    }
+}

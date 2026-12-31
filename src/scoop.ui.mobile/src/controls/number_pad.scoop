@@ -1,0 +1,251 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.surface.*
+import scoop.text.*
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.window.*
+
+/** 数字键盘左下角的操作。Decimal 支持句点或逗号。 */
+public enum NumberPadAction {
+    Clear(String),
+    Decimal(String),
+    Custom(String, () -> Unit !{Throw<Throwable>}),
+    Spacer
+}
+
+internal class NumberPadInput(
+    val value: Binding<String>,
+    val maxLength: Long?,
+    val action: NumberPadAction,
+    val enabled: Boolean,
+    val backspaceLabel: String,
+    val onComplete: (String) -> Unit !{Throw<Throwable>},
+    val onCancel: (() -> Unit !{Throw<Throwable>})?
+) {
+    init {
+        if ((maxLength ?: 1L) <= 0L)
+            throw IllegalArgumentException(Some("maxLength must be positive"))
+        when (action) {
+            case Decimal(val separator) -> {
+                if (separator != "." && separator != ",")
+                    throw IllegalArgumentException(Some("expected '.' or ','"))
+            }
+
+            else -> {}
+        }
+    }
+
+    private fun append(key: String) {
+        val current = value.value
+        val next = current + key
+        if (next.charLength > (maxLength ?: Long.MAX_VALUE)) return
+        value.value = next
+        if (maxLength == Some(next.charLength) && value.value == next) onComplete(next)
+    }
+    fun type(key: String): Boolean {
+        if (!enabled) return false
+        if (key.charLength == 1L && "0123456789".contains(key)) {
+            append(key)
+            return true
+        }
+        if (key != "." && key != ",") return false
+        when (action) {
+            case Decimal(val separator) -> {
+                val current = value.value
+                if (!current.contains(".") && !current.contains(","))
+                    append(if (current == "") "0" + separator else separator)
+                return true
+            }
+
+            else -> return false
+        }
+    }
+    fun backspace() {
+        if (!enabled) return
+        val current = value.value
+        if (current != "") value.value = current.substring(0L, current.charLength - 1L)
+    }
+    fun clear() {
+        if (enabled && value.value != "") value.value = ""
+    }
+    fun auxiliary() {
+        if (!enabled) return
+        when (action) {
+            case Clear(_) -> clear()
+            case Decimal(val separator) -> type(separator)
+            case Custom(_, val invoke) -> invoke()
+            case Spacer -> {}
+        }
+    }
+    fun keyboard(key: KeyEvent): Boolean {
+        val modifiers = key.modifiers
+        if (!enabled ||
+            key.state !=
+            ElementState.Pressed ||
+            key.synthetic ||
+            modifiers.alt ||
+            modifiers.control ||
+            modifiers.superKey ||
+            modifiers.function
+        )
+            return false
+        when (key.logicalKey) {
+            case Character(val text) -> return type(text)
+            case Named(NamedKey.Backspace) -> backspace()
+            case Named(NamedKey.Delete) -> clear()
+
+            case Named(NamedKey.Escape) -> {
+                val cancel = onCancel ?: return false
+                if (!key.isRepeat) cancel()
+            }
+
+            else -> return false
+        }
+        return true
+    }
+}
+
+private class NumberPad(private val props: Props<NumberPadInput>, scope: ComponentScope) :
+    Component(scope) {
+    private val handles = Array<FocusHandle>(12L) { _ -> FocusHandle() }
+    private val themes = controlsThemeSource()
+
+    public override fun onMount() {
+        scope
+            .keyNavigation(
+                NavigationOptions(
+                    Array<NavigationItem>(12L) { i ->
+                        NavigationItem(handles[i], (i / 3L).toInt(), (i % 3L).toInt())
+                    },
+                    NavigationLayout.Grid,
+                    direction = Some(LayoutDirection.Ltr)
+                )
+            )
+        scope
+            .resource {
+                scope
+                    .input
+                    .addDefaultAction { context, event ->
+                        when (event) {
+                            case Keyboard(val key) -> {
+                                if (!context.defaultPrevented && props.value.keyboard(key))
+                                    context.consume()
+                            }
+
+                            else -> {}
+                        }
+                    }
+            }
+    }
+    private fun keyView(index: Long, size: Double): View {
+        val input = props.value
+        val text = when (index) {
+            case 9L ->
+                when (input.action) {
+                    case Clear(val title) -> title
+                    case Custom(val title, _) -> title
+                    case Decimal(val separator) -> separator
+                    case Spacer -> return empty()
+                }
+            case 10L -> "0"
+            case 11L -> input.backspaceLabel
+            else -> (index + 1L).toString()
+        }
+        val special = index == 9L || index == 11L
+        val selectedHandle = handles[index]
+        val view = button(
+            text,
+            onClick = {
+                when (index) {
+                    case 9L -> props.value.auxiliary()
+                    case 11L -> props.value.backspace()
+                    else -> props.value.type(text)
+                }
+            }
+        ) {
+            this.enabled = input.enabled
+            this.variant = if (special) ButtonVariant.Ghost else ButtonVariant.Secondary
+            this.focus = FocusOptions(Some(selectedHandle))
+            this
+                .style {
+                    surface {
+                        minimumSize = Some(Size(0.0, 48.0))
+                        padding = Some(Insets(4.0, 6.0, 4.0, 6.0))
+                    }
+                    if (!special) text { fontSize = Some(size) }
+                }
+        }
+        if (index != 11L) return view
+        return element(input, { current, mount -> DeleteHold(current, mount) }, [view])
+    }
+    public override fun render(): View {
+        val size = themes.read(scope).tokens.typography.body.fontSize * 1.45
+        return direction(
+            column {
+                spacing = 8.0
+                alignment = CrossAlignment.Stretch
+                for (r in 0L..<4L) {
+                    row {
+                        spacing = 8.0
+                        alignment = CrossAlignment.Stretch
+                        for (c in 0L..<3L) {
+                            item(this @NumberPad.keyView(r * 3L + c, size)) {
+                                grow = 1.0
+                                basis = FlexBasis.Fixed(0.0)
+                            }
+                        }
+                    }
+                }
+            },
+            LayoutDirection.Ltr
+        )
+    }
+}
+
+// 长按认领触点并取消短按。焦点、读屏和普通点击仍由子按钮处理。
+private class DeleteHold(private val props: Props<NumberPadInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    private val area = scope.createArea()
+    private val hold = scope.longPress(area) { _ -> props.value.clear() }
+    init {
+        scope.routeChildren(area)
+    }
+    public override fun update(): UiInvalidation {
+        val enabled = props.value.enabled
+        area.scope.enabled = enabled
+        hold.update(LongPressOptions(enabled)) { _ -> props.value.clear() }
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val child = context.measureChild(0L, constraints)
+        context.placeChild(0L, Point(0.0, 0.0))
+        return LayoutResult(child, Unit)
+    }
+    public override fun scene(context: SceneContext, layout: Unit) {
+        context.place(area, Rect(0.0, 0.0, context.size.width, context.size.height))
+        context.children()
+    }
+}
+
+/**
+ * 固定数字键序的 3×4 键盘，输入保留前导零。maxLength 包含分隔符。
+ * 到达上限且绑定接受新值时触发 onComplete。长按退格清空，Escape 交给 onCancel。
+ */
+public fun numberPad(
+    value: Binding<String>,
+    maxLength: Long? = None,
+    action: NumberPadAction = NumberPadAction.Clear("清空"),
+    enabled: Boolean = true,
+    backspaceLabel: String = "退格",
+    onComplete: (String) -> Unit !{Throw<Throwable>} = {},
+    onCancel: (() -> Unit !{Throw<Throwable>})? = None,
+    key: ViewKey = ViewKey.Position
+): View = component(
+    NumberPadInput(value, maxLength, action, enabled, backspaceLabel, onComplete, onCancel),
+    { props, scope -> NumberPad(props, scope) }, key
+)

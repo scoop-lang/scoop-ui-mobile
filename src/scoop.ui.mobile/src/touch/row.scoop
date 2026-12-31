@@ -1,0 +1,518 @@
+package scoop.ui.mobile
+
+import scoop.graphics.*
+import scoop.icons.lucide.ellipsis
+import scoop.math.*
+import scoop.surface.*
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.window.*
+
+/** 操作所在的逻辑边，随布局方向镜像。 */
+public enum SwipeEdge {
+    Start, End
+}
+
+/** 列表中唯一已经展开的稳定行标识及操作边。 */
+public struct SwipeRowPosition(val key: ViewKey, val edge: SwipeEdge)
+
+/** 每个列表持有一个实例，重排、插入数据后继续按稳定 key 定位。 */
+public class SwipeableRowState public constructor() {
+    private val value = state<SwipeRowPosition?>(None)
+    public val opened: SwipeRowPosition? get() = value.value
+    public fun edge(key: ViewKey): SwipeEdge? {
+        val row = opened ?: return None
+        return if (row.key == key) Some(row.edge) else None
+    }
+    public fun open(key: ViewKey, edge: SwipeEdge = SwipeEdge.End) {
+        checkTouchKey(key)
+        val next = Some(SwipeRowPosition(key, edge))
+        if (opened != next) value.value = next
+    }
+    public fun close() {
+        if (opened != None) value.value = None
+    }
+    public fun close(key: ViewKey) {
+        if (edge(key) != None) close()
+    }
+}
+
+/** 各边按声明顺序布置。操作过多时，“更多”菜单仍显示全部操作。 */
+public class SwipeableRowBuilder internal constructor() {
+    public var start: Array<MobileAction> = []
+    public var end: Array<MobileAction> = []
+    public var enabled: Boolean = true
+    public var inline: Boolean = false
+    public var menuLabel: String = "更多操作"
+    public var actionWidth: Double = 76.0
+    public var gap: Double = 6.0
+    public var dragThreshold: Double = 8.0
+    public var releaseFraction: Double = 0.42
+    public var projectionSeconds: Double = 0.10
+    public var systemEdge: Double = 20.0
+    public var onDragCancel: (DragCancelReason) -> Unit !{Throw<Throwable>} = {}
+    public var onOpenChange: (SwipeEdge?) -> Unit !{Throw<Throwable>} = {}
+}
+
+private class SwipeRowInput(
+    val key: ViewKey,
+    val rows: SwipeableRowState,
+    val content: View,
+    val options: SwipeableRowBuilder
+) {
+    val actions = combined()
+    private fun combined(): Array<MobileAction> {
+        val all = ArrayList<MobileAction>()
+        for (action in options.start)
+            all.add(action)
+        for (action in options.end)
+            all.add(action)
+        return all.toArray()
+    }
+    init {
+        checkMobileActions(actions)
+        checkTouchLength(options.actionWidth, "action width", 44.0)
+        checkTouchLength(options.gap, "action gap")
+        checkTouchLength(options.dragThreshold, "drag threshold", 1.0)
+        checkTouchLength(options.projectionSeconds, "projection time")
+        checkTouchLength(options.systemEdge, "system edge")
+        if (!options.releaseFraction.isFinite() ||
+            options.releaseFraction <=
+            0.0 ||
+            options.releaseFraction >=
+            1.0
+        )
+            throw IllegalArgumentException(Some("release fraction must be in (0, 1)"))
+    }
+    fun requested(): SwipeEdge? {
+        if (!options.enabled) return None
+        return when (rows.edge(key)) {
+            case Some(SwipeEdge.Start) ->
+                if (options.start.size > 0L) Some(SwipeEdge.Start) else None
+            case Some(SwipeEdge.End) -> if (options.end.size > 0L) Some(SwipeEdge.End) else None
+            case None -> None
+        }
+    }
+    fun select(edge: SwipeEdge?) {
+        val previous = rows.edge(key)
+        if (edge == previous) return
+        when (edge) {
+            case Some(val next) -> rows.open(key, next)
+            case None -> rows.close(key)
+        }
+        options.onOpenChange(edge)
+    }
+}
+
+/** 横向拖动前景以露出操作，不会因全滑直接执行操作。 */
+public fun swipeableRow(
+    key: ViewKey,
+    rows: SwipeableRowState,
+    content: View,
+    configure: SwipeableRowBuilder.() -> Unit
+): View {
+    checkTouchKey(key)
+    val builder = SwipeableRowBuilder()
+    builder.configure()
+    return component(
+        SwipeRowInput(key, rows, content, builder),
+        { props, scope -> SwipeableRow(props, scope) },
+        key
+    )
+}
+
+private class SwipeableRow(private val props: Props<SwipeRowInput>, scope: ComponentScope) :
+    Component(scope) {
+    private val menu = state(false)
+    private val showingMenu = state(false)
+    private val more = FocusHandle()
+    private fun showMenu() {
+        val input = props.value
+        if (!input.options.enabled) return
+        input.select(None)
+        showingMenu.value = true
+        menu.value = true
+    }
+    public override fun onUnmount() {
+        props.value.rows.close(props.value.key)
+    }
+    public override fun render(): View {
+        val input = props.value
+        val options = input.options
+        val theme = touchTheme(scope)
+        val owner = this
+        val edge = input.requested()
+        val trigger = button({ appearance -> appearance.icon(ellipsis) }, { showMenu() }) {
+            enabled = options.enabled
+            focus = FocusOptions(handle = Some(owner.more))
+            semantics = ComponentSemantics(name = Some(options.menuLabel))
+            variant = ButtonVariant.Ghost
+            size = ButtonSize.Icon
+            style { surface { minimumSize = Some(Size(44.0, 44.0)) } }
+        }
+        val foreground = frame(
+            row {
+                alignment = CrossAlignment.Center
+                spacing = 8.0
+                logicalPadding = Some(LogicalInsets(16.0, 8.0, 6.0, 8.0))
+                item(input.content) { grow = 1.0 }
+                if (input.actions.size > 0L) item(trigger) { shrink = 0.0 }
+            }
+        ) {
+            style {
+                background(Some(Paint(theme.tokens.palette.card.background)))
+                if (!options.inline) {
+                    corners(Corners.all(16.0))
+                    border(Some(Border.all(1.0, theme.tokens.palette.border)))
+                }
+            }
+        }
+        val menuView = if (showingMenu.value)
+            bottomSheetMenu(menu.binding(), options.menuLabel, input.actions) {
+                focus { restoreTarget = Some(owner.more) }
+                onClosed = { _ -> if (!owner.menu.value) owner.showingMenu.value = false }
+            }
+        else
+            empty()
+        return element(
+            SwipeRowLayoutInput(
+                input,
+                edge,
+                theme.tokens.motion.resolve(theme.tokens.motion.selection)
+            ),
+            { props, scope -> SwipeRowLayout(props, scope) },
+            [
+                swipeRail(input, options.start, edge == Some(SwipeEdge.Start)),
+                swipeRail(input, options.end, edge == Some(SwipeEdge.End)),
+                foreground,
+                menuView
+            ]
+        )
+    }
+}
+
+private fun swipeRail(input: SwipeRowInput, actions: Array<MobileAction>, active: Boolean): View =
+    element(
+        RailInput(input.options.gap, active),
+        { props, scope -> SwipeRail(props, scope) },
+        Array<View>(actions.size) { index ->
+            mobileActionButton(actions[index], TouchActionLayout.Rail) { input.select(None) }
+        }
+    )
+
+private struct RailInput(val gap: Double, val active: Boolean)
+
+private class SwipeRail(private val props: Props<RailInput>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun update(): UiInvalidation {
+        scope.input.enabled = props.value.active
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val gap = props.value.gap
+        val width = constraints.minWidth
+        val count = min(context.childCount, ((width + gap) / (44.0 + gap)).toLong())
+        val stride = if (count > 0L) (width + gap) / count.toDouble() else 0.0
+        for (index in 0L..<context.childCount) {
+            if (index >= count)
+                context.skipChild(index)
+            else {
+                val offset = if (context.layoutDirection == LayoutDirection.Ltr)
+                    index
+                else
+                    count - 1L - index
+                context
+                    .measureChild(
+                        index,
+                        Constraints.tight(Size(stride - gap, constraints.minHeight))
+                    )
+                context.placeChild(index, Point(offset.toDouble() * stride, 0.0))
+            }
+        }
+        return LayoutResult(LayoutMetrics(Size(width, constraints.minHeight)), Unit)
+    }
+    public override fun scene(context: SceneContext, measured: Unit) {
+        context.children()
+    }
+}
+
+internal fun swipeRailExtent(width: Double, count: Long, action: Double, gap: Double): Double {
+    val available = max(0.0, width - 44.0)
+    if (count <= 0L || available < 44.0 + gap) return 0.0
+    return min(available, (action + gap) * count.toDouble())
+}
+
+internal fun touchLogicalOffset(physical: Double, direction: LayoutDirection): Double =
+    if (direction == LayoutDirection.Rtl) -physical else physical
+
+/** 限定速度投影，避免在释放瞬间的一次抖动让操作从一侧跳到另一侧。 */
+internal fun swipeRowTarget(
+    position: Double,
+    velocity: Double,
+    start: Double,
+    end: Double,
+    fraction: Double,
+    projection: Double
+): SwipeEdge? {
+    val extent = if (position > 0.0) start else end
+    if (extent <= 0.0 || position == 0.0) return None
+    val bounded = min(extent, abs(position))
+    val toward = velocity * if (position > 0.0) 1.0 else -1.0
+    val projected = bounded + max(-extent, min(extent, toward * projection))
+    if (projected < extent * fraction) return None
+    return Some(if (position > 0.0) SwipeEdge.Start else SwipeEdge.End)
+}
+
+private class SwipeRowLayoutInput(
+    val row: SwipeRowInput,
+    val edge: SwipeEdge?,
+    val motion: AnimationSpec?
+)
+
+private struct RowGeometry(
+    val width: Double,
+    val start: Double,
+    val end: Double,
+    val direction: LayoutDirection
+) {
+    fun offset(fraction: Double): Double = if (fraction > 0.0)
+        min(fraction, 1.0) * start
+    else
+        max(fraction, -1.0) * end
+    fun fraction(distance: Double): Double = if (distance > 0.0 && start > 0.0)
+        min(distance / start, 1.0)
+    else if (distance < 0.0 && end > 0.0) max(distance / end, -1.0) else 0.0
+    fun edgeAvailable(edge: SwipeEdge): Boolean = if (edge == SwipeEdge.Start)
+        start > 0.0
+    else
+        end > 0.0
+}
+
+private fun swipeEdgePosition(edge: SwipeEdge?): Double = when (edge) {
+    case Some(SwipeEdge.Start) -> 1.0
+    case Some(SwipeEdge.End) -> -1.0
+    case None -> 0.0
+}
+
+internal fun touchInsideEdges(x: Double, width: Double, edge: Double): Boolean = edge <=
+    0.0 ||
+    (x >= edge && x <= width - edge)
+
+private class SwipeRowLayout(
+    private val props: Props<SwipeRowLayoutInput>,
+    scope: ComponentScope
+) : Element<RowGeometry>(scope) {
+    private val area = scope.createArea()
+    private val motion = scope.animation(swipeEdgePosition(props.value.edge))
+    private var shape: RowGeometry? = None
+    private var origin: Double? = None
+    private var observed = props.value.edge
+    private val drag = scope
+        .drag(
+            area, dragOptions(), { point -> accepts(point) }, { event -> move(event) }
+        )
+    private val nativeSwipe = scope
+        .swipeGesture(
+            area, SwipeGestureOptions(contacts = false), { point -> accepts(point) },
+            { sample -> step(sample.direction == SwipeDirection.Right) }
+        )
+    private val tap = scope.press(area, PressOptions(false)) { props.value.row.select(None) }
+    init {
+        scope.routeChildren(area)
+        scope
+            .resource {
+                area
+                    .scope
+                    .addDefaultAction { context, event ->
+                        when (event) {
+                            case Keyboard(val key) -> keyboard(context, key)
+                            else -> {}
+                        }
+                    }
+            }
+    }
+    private fun dragOptions(): DragOptions {
+        val options = props.value.row.options
+        return DragOptions(DragAxis.Horizontal, options.dragThreshold, options.enabled)
+    }
+    private fun accepts(point: Point): Boolean {
+        val layout = shape ?: return false
+        val options = props.value.row.options
+        if (!options.enabled ||
+            !area.scope.isInputAllowed ||
+            (layout.start == 0.0 && layout.end == 0.0)
+        )
+            return false
+        val window = scope.nativeWindow.metrics ?: return true
+        val position = area.toWindow(Rect(point.x, point.y, 0.0, 0.0)) ?: return false
+        return touchInsideEdges(position.x, window.logicalSize.width, options.systemEdge)
+    }
+    private fun settle(edge: SwipeEdge?) {
+        val target = swipeEdgePosition(edge)
+        if (motion.state ==
+            AnimationState.Running &&
+            motion.target ==
+            target &&
+            when (props.value.motion) {
+                case Some(_) -> true;
+                case None -> false
+            }
+        )
+            return
+        if (motion.value == target && motion.state != AnimationState.Running) return
+        when (props.value.motion) {
+            case Some(val spec) -> motion.animateTo(target, spec)
+            case None -> motion.snapTo(target)
+        }
+    }
+    private fun step(right: Boolean) {
+        val layout = shape ?: return
+        val row = props.value.row
+        if (!row.options.enabled) return
+        drag.cancel()
+        val edge = if (right != (layout.direction == LayoutDirection.Rtl))
+            SwipeEdge.Start
+        else
+            SwipeEdge.End
+        val opened = row.requested()
+        if (opened != None && opened != Some(edge))
+            row.select(None)
+        else if (layout.edgeAvailable(edge)) row.select(Some(edge))
+    }
+    private fun keyboard(context: RoutedEventContext, key: KeyEvent) {
+        if (key.synthetic || key.state != ElementState.Pressed || context.defaultPrevented) return
+        val row = props.value.row
+        if (!row.options.enabled) return
+        when (key.logicalKey) {
+            case Named(NamedKey.Escape) -> {
+                if (origin == None && row.requested() == None) return
+                if (origin != None) drag.cancel() else row.select(None)
+            }
+
+            case Named(NamedKey.ArrowLeft) -> if (key.modifiers.alt) step(false) else return
+            case Named(NamedKey.ArrowRight) -> if (key.modifiers.alt) step(true) else return
+            else -> return
+        }
+        context.consume()
+    }
+    private fun follow(sample: DragSample) {
+        val current = shape ?: return
+        val start = origin ?: return
+        val distance = start + touchLogicalOffset(sample.displacement, current.direction)
+        motion.snapTo(current.fraction(distance))
+    }
+    private fun move(event: DragEvent) {
+        val row = props.value.row
+        val options = row.options
+        when (event) {
+            case Started(val sample) -> {
+                val current = shape ?: return
+                if (row.rows.edge(row.key) == None) row.rows.close()
+                motion.cancel()
+                origin = Some(current.offset(motion.value))
+                follow(sample)
+            }
+
+            case Moved(val sample) -> follow(sample)
+
+            case Ended(val sample) -> {
+                val current = shape ?: return
+                if (origin == None) return
+                follow(sample)
+                origin = None
+                val next = swipeRowTarget(
+                    current.offset(motion.value),
+                    touchLogicalOffset(sample.velocity, current.direction),
+                    current.start, current.end, options.releaseFraction, options.projectionSeconds
+                )
+                row.select(next)
+                if (scope.isMounted) settle(row.requested())
+            }
+
+            case Cancelled(_, val reason) -> {
+                if (origin == None) return
+                origin = None
+                if (scope.isMounted) settle(row.requested())
+                options.onDragCancel(reason)
+            }
+        }
+    }
+    public override fun update(): UiInvalidation {
+        val input = props.value
+        if (observed != input.edge) {
+            observed = input.edge
+            drag.cancel()
+        }
+        drag.update(dragOptions(), { point -> accepts(point) }, { event -> move(event) })
+        tap.update(PressOptions(input.edge != None)) { props.value.row.select(None) }
+        if (origin == None) settle(input.edge)
+        return UiInvalidation.Layout
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        RowGeometry
+    > {
+        val options = props.value.row.options
+        val content = context
+            .measureChild(
+                2L,
+                Constraints(
+                    constraints.maxWidth ?: constraints.minWidth, constraints.maxWidth,
+                    constraints.minHeight, constraints.maxHeight
+                )
+            )
+        val size = content.size
+        val width = size.width
+        val geometry = RowGeometry(
+            width,
+            swipeRailExtent(width, options.start.size, options.actionWidth, options.gap),
+            swipeRailExtent(width, options.end.size, options.actionWidth, options.gap),
+            context.layoutDirection
+        )
+        val distance = geometry.offset(motion.value)
+        val dx = touchLogicalOffset(distance, geometry.direction)
+        for (index in 0L..<2L) {
+            val visible = if (index == 0L) distance > 0.0 else distance < 0.0
+            if (!visible) {
+                context.skipChild(index)
+                continue
+            }
+            val extent = (if (index == 0L) geometry.start else geometry.end) - options.gap
+            context.measureChild(index, Constraints.tight(Size(max(0.0, extent), size.height)))
+            context.placeChild(index, Point(if (dx > 0.0) 0.0 else width - extent, 0.0))
+        }
+        context.placeChild(2L, Point(dx, 0.0))
+        context.measureChild(3L, Constraints())
+        context.placeChild(3L, Point(0.0, 0.0))
+        return LayoutResult(content, geometry)
+    }
+    public override fun scene(context: SceneContext, layout: RowGeometry) {
+        val bounds = Rect(0.0, 0.0, context.size.width, context.size.height)
+        context.clipRect(bounds)
+        if (bounds.width > 0.0 && bounds.height > 0.0) context.place(area, bounds)
+        context.children()
+        context
+            .onFrameComplete { result ->
+                if (result.submission == FrameSubmission.Accepted) {
+                    if (shape != Some(layout)) {
+                        drag.cancel()
+                        shape = Some(layout)
+                    }
+                    val row = props.value.row
+                    when (row.rows.edge(row.key)) {
+                        case Some(val edge) ->
+                            if (row.requested() ==
+                                None ||
+                                !layout.edgeAvailable(edge) ||
+                                area.visibleBounds ==
+                                None
+                            )
+                                row.rows.close(row.key)
+                        case None -> {}
+                    }
+                }
+            }
+    }
+}

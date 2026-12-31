@@ -1,0 +1,264 @@
+package scoop.ui.mobile
+
+import scoop.charset.unicodeCasefold
+import scoop.graphics.*
+import scoop.icons.lucide.check as selectedIcon
+import scoop.icons.lucide.chevronDown
+import scoop.icons.lucide.x as closeGlyph
+import scoop.text.*
+import scoop.ui.*
+import scoop.ui.component.*
+import scoop.ui.style.*
+import scoop.ui.text.TextEditorState
+
+/** 单选器文案及行为。open 为空时组件自行管理开关。 */
+public class BottomSheetSelectBuilder<T : Equals<T>> internal constructor() {
+    public var open: Binding<Boolean>? = None
+    public var key: ViewKey = ViewKey.Position
+    public var enabled: Boolean = true
+    public var searchable: Boolean = false
+    public var autoFocusSearch: Boolean = false
+    public var placeholder: String = "请选择"
+    public var searchPlaceholder: String = "搜索"
+    public var clearLabel: String = "清空搜索"
+    public var closeLabel: String = "关闭"
+    public var noResults: String = "暂无匹配项"
+    public var selectedLabel: String = "已选择"
+    public var matches: (Choice<T>, String) -> Boolean !{Throw<Throwable>} = { item, query ->
+        unicodeCasefold(item.label).contains(unicodeCasefold(query))
+    }
+    public var onValueChange: (T) -> Unit !{Throw<Throwable>} = {}
+    public var onOpenChange: (Boolean) -> Unit !{Throw<Throwable>} = {}
+}
+
+internal class SheetSelection<T : Equals<T>>(
+    val title: String,
+    val selected: Binding<T?>,
+    val choices: Array<Choice<T>>,
+    val options: BottomSheetSelectBuilder<T>
+) {
+    init {
+        // 与现有 Select 共享键和值不可重复的约定。
+        choiceSource(choices)
+    }
+    fun current(): Choice<T>? {
+        val value = selected.value
+        for (choice in choices)
+            if (Some(choice.value) == value) return Some(choice)
+        return None
+    }
+    fun filtered(text: String): Array<Choice<T>> {
+        val query = text.trim()
+        if (!options.searchable || query.byteLength == 0L) return choices
+        val result = ArrayList<Choice<T>>()
+        for (item in choices)
+            if (options.matches(item, query)) result.add(item)
+        return result.toArray()
+    }
+    fun onlyMatch(text: String): ViewKey? {
+        var result: ViewKey? = None
+        for (item in filtered(text)) {
+            if (!item.enabled) continue
+            if (result != None) return None
+            result = Some(item.key)
+        }
+        return result
+    }
+    fun choose(key: ViewKey): Boolean {
+        if (!options.enabled) return false
+        for (choice in choices) {
+            if (choice.key != key) continue
+            if (!choice.enabled) return false
+            val next = Some(choice.value)
+            if (selected.value == next) return true
+            selected.value = next
+            if (selected.value != next) return false
+            options.onValueChange(choice.value)
+            return true
+        }
+        return false
+    }
+}
+
+/** 复用 Choice 和可空选择绑定。searchable 开启后使用输入法组合结束后的文本过滤。 */
+public fun <T : Equals<T>> bottomSheetSelect(
+    title: String,
+    selected: Binding<T?>,
+    choices: Array<Choice<T>>,
+    configure: BottomSheetSelectBuilder<T>.() -> Unit = {}
+): View {
+    val builder = BottomSheetSelectBuilder<T>()
+    builder.configure()
+    return component(
+        SheetSelection(title, selected, choices, builder),
+        { props, scope -> SheetSelect(props, scope) },
+        builder.key
+    )
+}
+
+private class SheetSelect<T : Equals<T>>(
+    private val props: Props<SheetSelection<T>>,
+    scope: ComponentScope
+) : Component(scope) {
+    private val opened = state(false)
+    private val overlay = OverlayHandle()
+    private val query = TextEditorState()
+    private val field = FocusHandle()
+    private val closeFocus = FocusHandle()
+    private val triggerFocus = FocusHandle()
+    private val scroll = ScrollState()
+    private val navigation = TouchFocusList()
+    private fun choose(key: ViewKey) {
+        if (props.value.choose(key) && scope.isMounted) overlay.requestClose()
+    }
+    private fun option(item: Choice<T>, selected: Boolean, target: FocusHandle): View {
+        val options = props.value.options
+        return button(
+            { appearance ->
+                val caption = label(item.label) {
+                    style {
+                        color = Some(appearance.text.color)
+                        weight = Some(if (selected) 600 else 400)
+                    }
+                }
+                row {
+                    alignment = CrossAlignment.Center
+                    spacing = 12.0
+                    item(caption) { grow = 1.0 }
+                    if (selected) item(appearance.icon(selectedIcon)) { shrink = 0.0 }
+                }
+            },
+            { choose(item.key) }
+        ) {
+            key = item.key
+            focus = FocusOptions(handle = Some(target))
+            enabled = options.enabled && item.enabled
+            variant = if (selected) ButtonVariant.Secondary else ButtonVariant.Ghost
+            semantics = ComponentSemantics(
+                name = Some(item.label),
+                description = if (selected) Some(options.selectedLabel) else None
+            )
+            style {
+                surface {
+                    minimumSize = Some(Size(44.0, 48.0))
+                    style { corners(Corners.all(12.0)) }
+                }
+            }
+        }
+    }
+
+    public override fun render(): View {
+        val input = props.value
+        val options = input.options
+        val owner = this
+        val open = options.open ?: opened.binding()
+        val selected = input.current()
+        val caption = selected?.label ?: options.placeholder
+        val matches = input.filtered(query.committedText)
+        val list = if (matches.size == 0L)
+            frame(label(options.noResults)) { padding = Some(Insets.all(16.0)) }
+        else
+            navigation
+                .view(
+                    Array<ViewKey>(matches.size) { index -> matches[index].key },
+                    4.0,
+                    selected?.key
+                ) { index, target ->
+                    val choice = matches[index]
+                    owner.option(choice, selected?.key == Some(choice.key), target)
+                }
+        val search = searchField(query, options.clearLabel) {
+            placeholder = options.searchPlaceholder
+            semantics = ComponentSemantics(name = Some(options.searchPlaceholder))
+            focus = FocusOptions(handle = Some(owner.field))
+            onEdited = { _ -> owner.scroll.scrollTo(Point(0.0, 0.0)) }
+            onSubmit = { editor ->
+                if (!editor.isComposing) {
+                    when (owner.props.value.onlyMatch(editor.committedText)) {
+                        case Some(val key) -> owner.choose(key)
+                        case None -> {}
+                    }
+                }
+            }
+        }
+        val closeButton = button(
+            { appearance -> appearance.icon(closeGlyph) { size = 20.0 } },
+            { owner.overlay.requestClose() }
+        ) {
+            focus = FocusOptions(handle = Some(owner.closeFocus))
+            size = ButtonSize.Icon
+            variant = ButtonVariant.Ghost
+            semantics = ComponentSemantics(name = Some(options.closeLabel))
+            style { surface { minimumSize = Some(Size(44.0, 44.0)) } }
+        }
+        val title = column {
+            spacing = 4.0
+            label(input.title) {
+                style {
+                    fontSize = Some(16.0)
+                    weight = Some(600)
+                }
+            }
+            when (selected) {
+                case Some(val item) ->
+                    typography(options.selectedLabel + " · " + item.label, TypographyRole.Muted) {
+                        selectable = false
+                        settings { maxLines = Some(1L) }
+                    }
+                case None -> {}
+            }
+        }
+        val headerContent = column {
+            spacing = 12.0
+            alignment = CrossAlignment.Stretch
+            row {
+                alignment = CrossAlignment.Center
+                spacing = 8.0
+                item(title) { grow = 1.0 }
+                item(closeButton) { shrink = 0.0 }
+            }
+            if (options.searchable) frame(search) { height = Some(44.0) }
+        }
+        val triggerContent = row {
+            alignment = CrossAlignment.Center
+            spacing = 12.0
+            item(scoop.ui.component.label(caption) { settings { maxLines = Some(1L) } }) {
+                grow = 1.0
+            }
+            item(scoop.ui.component.icon(chevronDown) { size = 18.0 }) { shrink = 0.0 }
+        }
+        return bottomSheet(open, list) {
+            enabled = options.enabled
+            title(input.title)
+            header(headerContent)
+            scrollState = Some(owner.scroll)
+            handle = Some(owner.overlay)
+            trigger(triggerContent) {
+                focus = FocusOptions(handle = Some(owner.triggerFocus))
+                semantics = ComponentSemantics(name = Some(input.title + " · " + caption))
+                style {
+                    surface {
+                        minimumSize = Some(Size(44.0, 48.0))
+                        style { corners(Corners.all(14.0)) }
+                    }
+                }
+            }
+            showCloseButton = false
+            if (options.searchable) snapPoints = [DrawerSnapPoint.Fraction(1.0)]
+            focus {
+                restoreTarget = Some(owner.triggerFocus)
+                if (options.searchable)
+                    initialFocus = Some(
+                        if (options.autoFocusSearch) owner.field else owner.closeFocus
+                    )
+            }
+            onOpenChange = options.onOpenChange
+            onClosed = { _ ->
+                if (!open.value) {
+                    if (owner.query.text.byteLength > 0L) owner.query.replaceAll("")
+                    owner.scroll.scrollTo(Point(0.0, 0.0))
+                }
+            }
+        }
+    }
+}
