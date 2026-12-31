@@ -5,20 +5,19 @@ import scoop.ui.component.*
 import scoop.ui.mobile.*
 import scoop.ui.style.*
 
-internal fun inboxDemo(): View = component(Unit, { _, scope -> Inbox(scope) })
+internal fun inboxDemo(split: NavigationSplitState, columns: SplitColumns): View = component(
+    split,
+    { props, scope -> Inbox(props.value, columns, scope) }
+)
 
-private class Inbox(scope: ComponentScope) : Component(scope) {
-    private val split = NavigationSplitState()
+private class Inbox(
+    private val split: NavigationSplitState,
+    private val columns: SplitColumns,
+    scope: ComponentScope
+) : Component(scope) {
     private val folders = ["所有录音", "个人收藏"]
     private val notes = ["春日街景", "创作手记", "周五例会"]
     private val durations = ["01:36", "04:50", "28:15"]
-    private val back = MobileBackHandler { split.back(true) }
-    public override fun onMount() {
-        back.attach()
-    }
-    public override fun onUnmount() {
-        back.close()
-    }
     private val folder = state(0L)
     private val note = state(0L)
 
@@ -74,14 +73,7 @@ private class Inbox(scope: ComponentScope) : Component(scope) {
             menu,
             summary,
             Some(files),
-            SplitColumns(
-                breakpoints = MobileBreakpoints(
-                    regularWidth = 400.0,
-                    wide = 520.0,
-                    expanded = 760.0
-                ),
-                sidebarWidth = 204.0, contentWidth = 220.0, minimumDetail = 240.0, spacing = 8.0
-            )
+            columns
         )
         return mobileScaffold(panes, bottomBar = Some(footer))
     }

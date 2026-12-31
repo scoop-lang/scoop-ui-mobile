@@ -146,10 +146,6 @@ private class TouchDemo(scope: ComponentScope) : Component(scope) {
     private val undo = state<Memo?>(None)
     private val folders = ["工作", "灵感", "研究", "生活", "会议纪要", "播客", "课程", "未分类"]
 
-    public override fun onMount() {
-        rows.open(ViewKey.Number(2L))
-    }
-
     private fun matches(memo: Memo, selected: Long): Boolean = if (selected == 2L)
         memo.archived.value
     else

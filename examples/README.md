@@ -29,6 +29,16 @@ xcodebuild -project examples/ios/App.xcodeproj -scheme App -configuration Releas
   -destination 'generic/platform=iOS Simulator' -derivedDataPath "$PWD/target/iphone" build
 ```
 
+在已启动的 iPhone 模拟器上安装并运行界面测试。将 `DEVICE` 设为目标模拟器的 UDID，建议使用 iPhone 17。测试会旋转屏幕，检查录音详情、分栏与逐级返回，打开菜单和预约面板，截图保留在测试结果中。
+
+```sh
+xcrun simctl list devices booted
+xcrun simctl install "$DEVICE" target/iphone/Build/Products/Release-iphonesimulator/App.app
+xcodebuild -project examples/ios/Tests/Interaction.xcodeproj -scheme Interaction \
+  -destination "platform=iOS Simulator,id=$DEVICE" -derivedDataPath "$PWD/target/ios-tests" \
+  -parallel-testing-enabled NO test
+```
+
 ## Android
 
 ```sh
@@ -45,6 +55,12 @@ python3 examples/android/build.py --run --serial emulator-5554
 ```
 
 产物在 `target/android-mobile-gallery/scoop-mobile-gallery.apk`，应用 ID 为 `org.scooplang.mobilegallery`。本地调试签名文件留在被忽略的 target 中。示例最低 API 为 30，使用 OpenGL ES 3。
+
+在解锁的竖屏手机模拟器上，安装示例后可用下列命令重启本示例并验证目录、分栏、浮层返回、横滑、日期取消、整行设置、数字键盘与滑动确认。使用默认显示和字体大小，让数字键盘首行出现在视口内。脚本按 Android 辅助功能树定位控件。
+
+```sh
+python3 examples/android/smoke.py --serial emulator-5554
+```
 
 ## HarmonyOS
 

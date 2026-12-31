@@ -74,6 +74,11 @@ internal class BackLayer {
     }
     fun mount() {
         dispatcher = askOrNone<Context<MobileBackDispatcher>>()
+        // A menu can first enter the tree already open. Initial render precedes onMount.
+        when (layer) {
+            case Some(_) -> listener.attach(dispatcher)
+            case None -> {}
+        }
     }
     fun update(open: Boolean, handle: OverlayHandle) {
         if (open) {

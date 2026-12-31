@@ -12,6 +12,7 @@ import scoop.ui.component.*
 import scoop.ui.mobile.*
 import scoop.ui.style.*
 import scoop.ui.style.shadcn.shadcnTheme
+import scoop.window.Theme as WindowTheme
 
 private class Section(val name: String, val subtitle: String, val icon: SvgAsset, val tint: Color)
 
@@ -104,8 +105,8 @@ private fun menuItem(
     }
     val text = column {
         spacing = 3.0
-        typography(section.name, TypographyRole.Large)
-        typography(section.subtitle, TypographyRole.Muted)
+        typography(section.name, TypographyRole.Large) { selectable = false }
+        typography(section.subtitle, TypographyRole.Muted) { selectable = false }
     }
     val content = row {
         alignment = CrossAlignment.Center
@@ -130,7 +131,30 @@ private class Catalogue(private val start: Long, scope: ComponentScope) : Compon
     private val panes = SplitColumns(sidebarWidth = 290.0, spacing = 0.0)
 
     private var expanded = false
-    private val back = MobileBackHandler { routes.pop() || (!expanded && split.back()) }
+    private val inboxSplit = NavigationSplitState()
+    private val inboxColumns = SplitColumns(
+        breakpoints = MobileBreakpoints(
+            regularWidth = 400.0,
+            wide = 520.0,
+            expanded = 760.0
+        ),
+        sidebarWidth = 204.0, contentWidth = 220.0, minimumDetail = 240.0, spacing = 8.0
+    )
+    private var inboxWidth = 0.0
+    private val back = MobileBackHandler { goBack() }
+
+    // Both back buttons reveal a hidden parent first. If all parents are visible,
+    // leave the inbox immediately, without a tap that changes nothing on screen.
+    private fun goBack(): Boolean {
+        if (routes.current == 4L) {
+            val preferred = inboxSplit.preferred.value
+            val count = inboxColumns.visibleColumns(inboxWidth, true, preferred).size
+            if (count == 1L || (count == 2L && preferred == NavigationColumn.Detail)) {
+                if (inboxSplit.back(true)) return true
+            }
+        }
+        return routes.pop() || (!expanded && split.back())
+    }
     public override fun onMount() {
         back.attach()
     }
@@ -174,7 +198,7 @@ private class Catalogue(private val start: Long, scope: ComponentScope) : Compon
                         None
                     else
                         Some {
-                            if (!this @Catalogue.routes.pop()) this @Catalogue.split.back()
+                            this @Catalogue.goBack()
                             Unit
                         },
                     backLabel = "返回",
@@ -183,13 +207,14 @@ private class Catalogue(private val start: Long, scope: ComponentScope) : Compon
             )
             separator()
         }
-        if (inbox) return mobileScaffold(inboxDemo(), Some(header))
+        if (inbox) return mobileScaffold(inboxDemo(inboxSplit, inboxColumns), Some(header))
         val body = when (i) {
             1L -> touchDemo()
             2L -> wheelsDemo()
             3L -> controlsDemo()
             else ->
                 layoutDemo(info) {
+                    inboxSplit.show(NavigationColumn.Sidebar)
                     routes.push(4L);
                     Unit
                 }
@@ -205,6 +230,7 @@ private class Catalogue(private val start: Long, scope: ComponentScope) : Compon
     public override fun render(): View = mobileLayout { info ->
         val wide = panes.visibleColumns(info.width, false, split.preferred.value).size > 1L
         expanded = wide
+        inboxWidth = if (wide) info.width - panes.sidebarWidth - panes.spacing else info.width
         val pages = navigationStack(routes) { i -> page(i, info, wide) }
         navigationSplitView(split, index(wide), pages, columns = panes)
     }
@@ -217,13 +243,32 @@ public fun mobileGallery(section: Long = -1L): View {
     return component(section, { props, mount -> Catalogue(props.value, mount) })
 }
 
-private class GalleryRoot(scope: ComponentScope) : Component(scope) {
-    public override fun render(): View = mobileGallery()
+private class GalleryRoot(private val source: ThemeSource, scope: ComponentScope) :
+    Component(scope) {
+    private fun update(theme: WindowTheme?) {
+        val mode = if (theme == Some(WindowTheme.Dark)) ThemeMode.Dark else ThemeMode.Light
+        if (source.current.value.tokens.mode != mode) source.current.value = shadcnTheme(mode)
+    }
+    public override fun onMount() {
+        val window = scope.nativeWindow
+        update(window.observedTheme)
+        scope
+            .observeWindow(window) { event ->
+                when (event) {
+                    case ThemeChanged(val theme) -> update(theme)
+                    else -> {}
+                }
+            }
+    }
+    public override fun render(): View {
+        val fill = Paint(source.current.value.tokens.palette.background.background)
+        return frame(mobileGallery()) { style { background(Some(fill)) } }
+    }
 }
 
 /** A single scene per platform window. The theme can be switched by the application. */
 public class MobileGalleryScene public constructor() {
     public val back: MobileBackDispatcher = MobileBackDispatcher()
     public val theme: ThemeSource = ThemeSource(shadcnTheme())
-    public fun root(scope: ComponentScope): Component = GalleryRoot(scope)
+    public fun root(scope: ComponentScope): Component = GalleryRoot(theme, scope)
 }

@@ -3,6 +3,7 @@ package scoop.ui.mobile
 import scoop.collections.HashSet
 import scoop.collections.HashMap
 import scoop.graphics.*
+import scoop.graphics.text.TextAlignment
 import scoop.graphics.svg.SvgAsset
 import scoop.text.trim
 import scoop.ui.*
@@ -69,7 +70,11 @@ internal fun mobileActionButton(
                     weight = Some(500)
                     fontSize = Some(appearance.text.fontSize * if (rail) 0.9 else 1.0)
                 }
-                if (rail) settings { maxLines = Some(1L) }
+                if (rail)
+                    settings {
+                        maxLines = Some(1L);
+                        alignment = TextAlignment.Center
+                    }
             }
             val iconView = when (action.icon) {
                 case Some(val glyph) -> Some(appearance.icon(glyph) { size = 18.0 })

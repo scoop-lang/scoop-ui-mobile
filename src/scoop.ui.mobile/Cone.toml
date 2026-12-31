@@ -49,3 +49,7 @@ path = "src"
 
 [[test.sources]]
 path = "tests"
+
+[[test.sources]]
+path = "tests-darwin"
+when = { os = "darwin" }

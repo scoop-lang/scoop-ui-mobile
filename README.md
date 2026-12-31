@@ -23,6 +23,18 @@ scoop test src/scoop.ui.mobile --release
 scoop run examples/preview --release
 ```
 
+## 模拟器实测
+
+下图依次为 iOS 深色模式、Android 竖屏流式布局和日期时间面板。横屏平板上，列表与详情可以同时显示。
+
+<p>
+  <img src="docs/images/ios-dark.png" height="430" alt="iOS 深色模式下的组件入口">
+  <img src="docs/images/android-layout.png" height="430" alt="Android 手机上的紧凑网格和自动换行标签">
+  <img src="docs/images/android-date.png" height="430" alt="Android 日期时间滚轮和底部操作栏">
+</p>
+
+<img src="docs/images/android-tablet.png" width="650" alt="Android 平板窗口上的分栏、四列网格和单行标签">
+
 ## 组件
 
 | 使用场景 | 组件与示例 |

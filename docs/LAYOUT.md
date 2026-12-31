@@ -80,11 +80,11 @@ flowLayout {
 }
 ```
 
-Flow 按父容器给出的宽度上限扣除内边距，将剩余宽度作为子项测量上限。按源码顺序逐件放置，刚好容纳时留在原行。无宽度上限时仅显式换行。默认填满有界宽度，设置 `fillWidth = false` 可按最长行收紧。使用逻辑起点、终点、居中或 SpaceBetween。末行默认靠起点，设 `distributeLastLine = true` 可让 SpaceBetween 同样作用于末行。基线对齐按每行最大上升和下降距离合计高度，无文字基线的项目以底边参与。RTL 镜像位置并保留源顺序。网格和 Flow 会测量全部项目，超长记录建议使用虚拟列表。
+Flow 先按自然尺寸测量子项，只有单项超出整行可用空间时才按扣除内边距后的宽度重新测量。需要固定视口的滚动项应先用 frame 指定尺寸。按源码顺序逐件放置，刚好容纳时留在原行。无宽度上限时仅显式换行。默认填满有界宽度，设置 `fillWidth = false` 可按最长行收紧。使用逻辑起点、终点、居中或 SpaceBetween。末行默认靠起点，设 `distributeLastLine = true` 可让 SpaceBetween 同样作用于末行。基线对齐按每行最大上升和下降距离合计高度，无文字基线的项目以底边参与。RTL 镜像位置并保留源顺序。网格和 Flow 会测量全部项目，超长记录建议使用虚拟列表。
 
 ## 验收
 
-运行 `scoop test src/scoop.ui.mobile --release`。用预览窗口测试 320×710、390×844、844×390、1100×820，再在 599/600、839/840、1199/1200 两侧来回缩放。检查换行临界值、导航标题中心、滚动位置、选择和焦点、返回路径。另在目标平台验证带刘海安全区、浮动键盘、大字体与手势返回。
+运行 `scoop test src/scoop.ui.mobile --release`。macOS 的[窗口回归](../src/scoop.ui.mobile/tests-darwin/layout_window.scoop) 需要图形会话。它在同一窗口内连续提交六帧，断言栏位、标题栏、底栏、滚动视口的实际位置和返回后的滚动偏移。用预览窗口测试 320×710、390×844、844×390、1100×820，再在 599/600、839/840、1199/1200 两侧来回缩放。检查换行临界值、导航标题中心、滚动位置、选择和焦点、返回路径。另在目标平台验证带刘海安全区、浮动键盘、大字体与手势返回。
 
 设计参考包括 [Android 窗口尺寸分类](https://developer.android.com/develop/ui/compose/layouts/adaptive/use-window-size-classes)、[SwiftUI Layout](https://developer.apple.com/documentation/swiftui/layout)、[NavigationStack](https://developer.apple.com/documentation/swiftui/navigationstack) 和 [NavigationSplitView](https://developer.apple.com/documentation/swiftui/navigationsplitview)。断点和空间分类由 Scoop 根据逻辑窗口计算，允许应用覆盖。
 

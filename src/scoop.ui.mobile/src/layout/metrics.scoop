@@ -160,7 +160,11 @@ private class MobileRoot(private val props: Props<RootProps>, scope: ComponentSc
         return column {
             this.alignment = CrossAlignment.Stretch
             this.padding = Insets(bottom = if (input.avoid) info.keyboardInset else 0.0)
-            this.item(child) { this.grow = 1.0 }
+            this
+                .item(child) {
+                    this.basis = FlexBasis.Fixed(0.0);
+                    this.grow = 1.0
+                }
         }
     }
 }
@@ -191,7 +195,11 @@ public fun mobileScaffold(
         case Some(val item) -> this.item(item) { this.shrink = 0.0 }
         case None -> {}
     }
-    this.item(body) { this.grow = 1.0 }
+    this
+        .item(body) {
+            this.basis = FlexBasis.Fixed(0.0);
+            this.grow = 1.0
+        }
     when (bottomBar) {
         case Some(val item) -> this.item(item) { this.shrink = 0.0 }
         case None -> {}

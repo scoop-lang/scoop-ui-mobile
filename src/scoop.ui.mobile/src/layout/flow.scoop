@@ -171,7 +171,16 @@ private class FlowInk(private val props: Props<FlowOptions>, scope: ComponentSco
                 case Some(val width) -> Some(bigger(0.0, width - total.width))
             }
         )
-        val items = Array<LayoutMetrics>(context.childCount) { i -> context.measureChild(i, child) }
+        // A text or action view may expand to a finite proposal. Measure its ideal width
+        // first, then reflow only the children that cannot fit on an empty line.
+        val items = Array<LayoutMetrics>(context.childCount) { i ->
+            val ideal = context.measureChild(i, Constraints())
+            when (child.maxWidth) {
+                case Some(val max) ->
+                    if (ideal.size.width > max) context.measureChild(i, child) else ideal
+                case None -> ideal
+            }
+        }
         val result = planFlow(p, items, constraints, direction)
         for (i in 0L..<items.size)
             context.placeChild(i, result.positions[i])

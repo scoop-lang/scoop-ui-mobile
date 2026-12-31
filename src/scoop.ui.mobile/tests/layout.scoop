@@ -170,4 +170,21 @@ private class ResponsiveLayoutTest {
         upper.close()
         assertFalse(back.dispatch())
     }
+    @Test
+    fun `an initially open sheet receives back before its page`() {
+        val host = MobileBackDispatcher()
+        val overlay = BackLayer()
+        val handle = OverlayHandle()
+        overlay.update(true, handle)
+        handle(Context(host)) {
+            overlay.mount()
+        }
+        assertTrue(host.dispatch())
+        overlay.update(false, handle)
+        assertFalse(host.dispatch())
+        overlay.update(true, handle)
+        assertTrue(host.dispatch())
+        overlay.unmount()
+        assertFalse(host.dispatch())
+    }
 }
